@@ -20,6 +20,8 @@ const CRUISE_LIMIT = 300 / KM_PER_HOUR;
 const TURBO_LIMIT = 350 / KM_PER_HOUR;
 const LIFT_OFF_BRAKE = 40;
 const TRACK_UNITS_PER_METRE = 1.7;
+const LANE_SIGNAL_TIME = .74;
+const LANE_CHANGE_TIME = .94;
 const CAR_WIDTH_SCALE = 1.4;
 const CAR_DEPTH_SCALE = .56;
 const CONTACT_INSET = 3.1;
@@ -166,7 +168,7 @@ function newRace() {
     suspension: { roll: 0, pitch: 0, heave: 0, rollVelocity: 0, pitchVelocity: 0, heaveVelocity: 0 }, sparks: [],
     boost: 0.55, boosting: false, nextTraffic: 0,
     course: [makeSection(0, 0, 23), makeSection(1, 0, 45)],
-    traffic: [{ z: 157, x: -44, lane: -.74, v: 22, branch: 0, phase: 0, model: 'hatch', paint: 'amber' }],
+    traffic: [{ z: 157, x: -HALF_ROAD * .66, lane: -1, v: 22, branch: 0, phase: 0, model: 'hatch', paint: 'amber', changeAt: .17 }],
     notice: '', noticeFor: 0,
     hit: 0, hitsLeft: MAX_HITS, offroad: false, previousBoost: false, braking: false,
     passes: 0, closePasses: 0, score: 0, multiplier: 1, rewards: [],
@@ -231,7 +233,8 @@ function spawnTraffic() {
   const branch = section.choice ?? Number(sectionPosition(z) > EXIT_START + 90 && index % 3 === 0);
   const lane = Math.floor(random(index + 11) * 3) - 1;
   race.traffic.push({
-    z, x: lane * roadHalf(sectionPosition(z), branch) * .69, lane, v: 20 + random(index + 51) * 11, branch,
+    z, x: lane * roadHalf(sectionPosition(z), branch) * .66, lane, v: 20 + random(index + 51) * 11, branch,
+    changeAt: index % 3 === 1 ? Infinity : race.elapsed + .48 + random(index + 85) * 1.35,
     model: ['sedan', 'hatch', 'wagon'][index % 3],
     phase: random(index + 75) * 12, paint: ['amber', 'teal', 'rose', 'cream'][index % 4],
   });
@@ -405,6 +408,12 @@ function resolveContact(car, contact, sideGap, width) {
   const closing = race.v - car.v;
   if (!car.contact) {
     car.touched = true;
+    if (car.laneChange) {
+      if (car.laneChange.elapsed >= LANE_SIGNAL_TIME + LANE_CHANGE_TIME / 2) car.lane = car.laneChange.target;
+      car.laneChange = null;
+      car.yaw = 0;
+      car.changeAt = race.elapsed + 5;
+    }
     race.hit = .54;
     race.hitsLeft = Math.max(0, race.hitsLeft - 1);
     announce(`ПРОЧНОСТЬ  ${race.hitsLeft}/${MAX_HITS}`, .85);
@@ -450,9 +459,8 @@ function updateVehicles(dt, previousPlayer) {
   for (const car of race.traffic) {
     const previousCar = { x: laneOffset(car), z: car.z };
     const carSection = roadSection(race.course, car.z);
-    const position = sectionPosition(car.z);
     if (car.impact) updateTrafficImpact(car, dt);
-    else car.x = trafficLane(car, position);
+    else updateTrafficSteering(car, dt);
     car.z += trackAdvance(car.v, dt, car.z, laneOffset(car));
     if (carSection !== roadSection(race.course, car.z)) {
       car.arrival = { index: Math.floor(car.z / SECTION_LENGTH), branch: car.branch ?? 0 };
@@ -507,10 +515,77 @@ function updateVehicles(dt, previousPlayer) {
   });
 }
 
-function trafficLane(car, position) {
+function trafficLane(car, position, lane = car.lane) {
   const narrowing = laneLayout(position, car.branch);
-  const lane = mix(car.lane * .66, (car.lane < 0 ? -.50 : .50), narrowing);
-  return lane * roadHalf(position, car.branch) + Math.sin(race.elapsed * .7 + car.phase) * 5;
+  const centerLane = mix(lane * .66, (lane < 0 ? -.50 : .50), narrowing);
+  return centerLane * roadHalf(position, car.branch) + Math.sin(race.elapsed * .7 + (car.phase ?? 0)) * 5;
+}
+
+function trafficLaneChoices(car) {
+  const duration = LANE_SIGNAL_TIME + LANE_CHANGE_TIME + .12;
+  const end = car.z + car.v * TRACK_UNITS_PER_METRE * duration / .90;
+  if (Math.floor(end / SECTION_LENGTH) !== Math.floor(car.z / SECTION_LENGTH)) return [];
+  const first = sectionPosition(car.z);
+  const last = sectionPosition(end);
+  if (last >= EXIT_START - 55 && first < EXIT_CHOICE + 58) return [];
+  const entering = laneLayout(first, car.branch);
+  const leaving = laneLayout(last, car.branch);
+  if (entering < .04 && leaving < .04) return [-1, 0, 1];
+  if (entering > .96 && leaving > .96) return [-1, 1];
+  return [];
+}
+
+function laneChangeClear(car, target, duration) {
+  const targetLane = trafficLane(car, sectionPosition(car.z), target);
+  const overlaps = (z, speed) => {
+    const gap = z - car.z;
+    const finalGap = gap + (speed - car.v) * TRACK_UNITS_PER_METRE * duration;
+    return Math.min(gap, finalGap) < 39 && Math.max(gap, finalGap) > -38;
+  };
+  const playerLaneGap = race.x - (targetLane + branchOffset(race.course, car.z, car.branch ?? 0));
+  if (Math.abs(playerLaneGap) < 27 && overlaps(race.z, race.v)) return false;
+  const section = Math.floor(car.z / SECTION_LENGTH);
+  return !race.traffic.some((other) => {
+    if (other === car || other.branch !== car.branch || Math.floor(other.z / SECTION_LENGTH) !== section
+        || !overlaps(other.z, other.v)) return false;
+    return Math.abs(other.x - targetLane) < 30 || other.laneChange?.target === target;
+  });
+}
+
+function updateTrafficSteering(car, dt) {
+  const position = sectionPosition(car.z);
+  const straight = trafficLane(car, position);
+  if (!car.laneChange && race.elapsed >= car.changeAt && car.z > race.z + 22 && car.z < race.z + 440) {
+    const options = trafficLaneChoices(car);
+    const from = options.indexOf(options.includes(car.lane) ? car.lane : 1);
+    const neighbors = [options[from - 1], options[from + 1]].filter(lane => lane !== undefined);
+    if ((car.phase ?? 0) > 6) neighbors.reverse();
+    const target = neighbors.find(lane => laneChangeClear(car, lane, LANE_SIGNAL_TIME + LANE_CHANGE_TIME));
+    if (target !== undefined) car.laneChange = { target, direction: Math.sign(target - car.lane), elapsed: 0 };
+    else car.changeAt = race.elapsed + .48;
+  }
+  const change = car.laneChange;
+  if (!change) {
+    car.x = straight;
+    return;
+  }
+  const elapsed = change.elapsed + dt;
+  if (change.elapsed < LANE_SIGNAL_TIME && elapsed >= LANE_SIGNAL_TIME && !laneChangeClear(car, change.target, LANE_CHANGE_TIME)) {
+    car.laneChange = null;
+    car.changeAt = race.elapsed + 1.2;
+    car.x = straight;
+    return;
+  }
+  change.elapsed = elapsed;
+  const progress = clamp((elapsed - LANE_SIGNAL_TIME) / LANE_CHANGE_TIME, 0, 1);
+  car.x = mix(straight, trafficLane(car, position, change.target), smooth(progress));
+  car.yaw = change.direction * .19 * Math.sin(Math.PI * progress);
+  if (progress === 1) {
+    car.lane = change.target;
+    car.laneChange = null;
+    car.yaw = 0;
+    car.changeAt = race.elapsed + 7 + (car.phase ?? 0) * .36;
+  }
 }
 
 function updateTrafficImpact(car, dt) {
@@ -610,6 +685,10 @@ function projection(z, scene) {
   const road = (route, branch, opacity, parent = -1) => {
     const offset = (sectionCenter(route, position, branch) - roadCenter) * k;
     const width = roadHalf(position, branch) * k;
+    const split = Math.abs(exitOffset(route, position));
+    const mainHalf = roadHalf(position, 0);
+    const exitHalf = roadHalf(position, 1);
+    const exitAccess = split + exitHalf - mainHalf > 8 && split < (mainHalf + exitHalf) * .92;
     let roadX = x + offset;
     const leaving = scene.departure > 0 && parent === scene.abandoned;
     if (leaving) {
@@ -622,7 +701,7 @@ function projection(z, scene) {
     }
     const sceneryWeight = leaving ? opacity * (1 - scene.departure) : opacity;
     return { x: roadX, y, offset, width, opacity, sceneryWeight, narrowing: laneLayout(position, branch),
-      dropSide: branch ? -route.side : route.side };
+      dropSide: branch ? -route.side : route.side, exitAccess };
   };
   let primary = 0;
   let roads;
@@ -657,7 +736,7 @@ function laneDivider(road, ending) {
   return -road.dropSide * lane * (1 - road.narrowing);
 }
 
-function drawLaneDashes(a, b, near, far, paint, opacity) {
+function forEachDash(a, b, near, far, draw) {
   const startOfCycle = Math.floor(a.z / LANE_REPEAT) * LANE_REPEAT;
   for (let cycle = startOfCycle; cycle < b.z; cycle += LANE_REPEAT) {
     const start = Math.max(a.z, cycle);
@@ -667,6 +746,12 @@ function drawLaneDashes(a, b, near, far, paint, opacity) {
     const to = (stop - a.z) / (b.z - a.z);
     const head = { x: mix(near.x, far.x, from), y: mix(a.y, b.y, from) };
     const tail = { x: mix(near.x, far.x, to), y: mix(a.y, b.y, to) };
+    draw(head, tail, from, to);
+  }
+}
+
+function drawLaneDashes(a, b, near, far, paint, opacity) {
+  forEachDash(a, b, near, far, (head, tail, from, to) => {
     const startWidth = mix(a.k, b.k, from) * .79;
     const endWidth = mix(a.k, b.k, to) * .79;
     for (const ending of [false, true]) {
@@ -677,7 +762,7 @@ function drawLaneDashes(a, b, near, far, paint, opacity) {
       ctx.globalAlpha = opacity * fade;
       ribbon(paint, head, tail, mix(dividerA, dividerB, from), mix(dividerA, dividerB, to), startWidth, endWidth);
     }
-  }
+  });
 }
 
 function drawHatchedIsland(a, b, first, second) {
@@ -738,7 +823,16 @@ function drawRoad(a, b, light) {
     ribbon(shoulder, near, far, 0, 0, near.width, far.width);
     ribbon(pavement, near, far, 0, 0, near.width * .92, far.width * .92);
     for (const side of [-1, 1]) {
-      ribbon(edgePaint, near, far, side * near.width * .92, side * far.width * .92, a.k * .86, b.k * .86);
+      const edgeNear = side * near.width * .92;
+      const edgeFar = side * far.width * .92;
+      if (near.exitAccess && side === near.dropSide) {
+        forEachDash(a, b, near, far, (head, tail, from, to) => {
+          ribbon(edgePaint, head, tail, mix(edgeNear, edgeFar, from), mix(edgeNear, edgeFar, to),
+            mix(a.k, b.k, from) * .86, mix(a.k, b.k, to) * .86);
+        });
+      } else {
+        ribbon(edgePaint, near, far, edgeNear, edgeFar, a.k * .86, b.k * .86);
+      }
     }
     drawLaneDashes(a, b, near, far, lanePaint, opacity);
   }
@@ -767,7 +861,7 @@ const carModels = {
   wagon: { width: 10.6, length: 16.1, wheelbase: 19.3, belt: 7.4, nose: 6.8, roof: 14.6, cabinBack: -15.0, cabinFront: 7.0, roofBack: -13.4, roofFront: 3.0, cabinWidth: .91 },
 };
 
-function drawCar(x, y, size, paint, { model = 'sedan', brake = false, boost = false, yaw = 0, suspension } = {}) {
+function drawCar(x, y, size, paint, { model = 'sedan', brake = false, boost = false, yaw = 0, signal = 0, suspension } = {}) {
   const [shade, body, highlight] = paints[paint];
   const car = carModels[model];
   const { width, length, belt, nose } = car;
@@ -854,8 +948,10 @@ function drawCar(x, y, size, paint, { model = 'sedan', brake = false, boost = fa
       const inner = model === 'wagon' ? .73 : .60;
       panel(lamps, -width * .9, -width * inner, 4, belt - .52, end);
       panel(lamps, width * inner, width * .9, 4, belt - .52, end);
-      panel('#eca473', -width * .90, -width * inner, belt - 1.12, belt - .50, end);
-      panel('#eca473', width * inner, width * .90, belt - 1.12, belt - .50, end);
+      panel(signal < 0 ? '#ffda68' : '#a66e64', -width * .90, -width * inner,
+        belt - (signal < 0 ? 1.95 : 1.12), belt - .50, end);
+      panel(signal > 0 ? '#ffda68' : '#a66e64', width * inner, width * .90,
+        belt - (signal > 0 ? 1.95 : 1.12), belt - .50, end);
     }
     panel('#f4dca6', -1.8, 1.8, 3.58, 4.55, end);
   } else {
@@ -975,8 +1071,10 @@ function drawTrafficCar(car, point) {
   const opacity = road?.opacity ?? 0;
   if (point.k <= .10 || opacity <= .04) return;
   const x = road.x + car.x * point.k;
+  const change = car.laneChange;
+  const signal = change && Math.floor(change.elapsed / .18) % 2 === 0 ? change.direction : 0;
   ctx.globalAlpha = opacity;
-  drawCar(x, point.y, point.k * CAR_WIDTH_SCALE, car.paint, { model: car.model, yaw: car.yaw, brake: car.braking });
+  drawCar(x, point.y, point.k * CAR_WIDTH_SCALE, car.paint, { model: car.model, yaw: car.yaw, brake: car.braking, signal });
   ctx.globalAlpha = 1;
 }
 
