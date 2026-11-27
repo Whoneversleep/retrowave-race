@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#100b1b">
+  <title>Последний свет — аркадная гонка</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="race.js" defer></script>
+</head>
+<body>
+  <main class="cabinet">
+    <header class="bar">
+      <div class="brand"><i aria-hidden="true"></i><span>ПОСЛЕДНИЙ СВЕТ</span></div>
+      <div class="actions">
+        <button id="sound" type="button" aria-pressed="true">Звук</button>
+        <button id="pause" type="button" disabled>Пауза</button>
+      </div>
+    </header>
+    <section class="screen menu-screen" id="game-screen" aria-label="Гоночный экран">
+      <canvas id="race" width="320" height="224" aria-label="Пиксельная трасса на закате"></canvas>
+      <div class="hud" id="hud" hidden>
+        <div class="hud-dome" id="hud-dome">
+          <div class="hud-panel readout health" id="hud-health">
+            <span>ПРОЧНОСТЬ</span><b id="durability">3/3</b>
+            <div class="health-lamps health-3" id="health-lamps" aria-hidden="true"><i></i><i></i><i></i></div>
+          </div>
+          <div class="hud-panel hud-nav" id="hud-nav">
+            <div class="route" id="route"></div>
+          </div>
+          <div class="hud-panel readout speed" id="hud-speed">
+            <span>КМ/Ч</span><b id="speed">000</b>
+            <div class="velocity" aria-hidden="true"><i id="velocity"></i></div>
+          </div>
+          <div class="message" id="message" role="status"></div>
+          <div class="reward" id="reward" role="status" aria-atomic="true" hidden>
+            <span id="reward-title"></span>
+            <b id="reward-points"></b>
+            <span id="reward-bonus" hidden></span>
+          </div>
+          <div class="hud-panel turbo" id="hud-turbo"><span>ТУРБО</span><div class="charge"><i id="charge"></i></div></div>
+          <div class="hud-panel scoreboard" id="hud-score">
+            <span>СЧЁТ</span><div><b id="score">0</b><strong id="multiplier" aria-label="Множитель 1">×1</strong></div>
+          </div>
+        </div>
+      </div>
+      <div class="overlay" id="overlay">
+        <div class="intro">
+          <p id="eyebrow" hidden></p>
+          <h1 id="title">Последний<br>свет</h1>
+          <p id="description" hidden></p>
+          <button class="primary" id="play" type="button">В путь</button>
+        </div>
+      </div>
+    </section>
+    <footer class="keys" aria-label="Управление">
+      <span><kbd>←</kbd> <kbd>→</kbd> Руль</span>
+      <span><kbd>↑</kbd> Газ · отпусти для торможения</span>
+      <span><kbd>Пробел</kbd> Турбо</span>
+      <span><kbd>Esc</kbd> Пауза</span>
+    </footer>
+    <div class="touch" aria-label="Сенсорное управление">
+      <button type="button" data-key="left" aria-label="Влево">◀</button>
+      <button type="button" data-key="right" aria-label="Вправо">▶</button>
+      <button type="button" data-key="boost">Турбо</button>
+      <button type="button" data-key="gas" aria-label="Газ. Отпусти для торможения">Газ</button>
+    </div>
+  </main>
+</body>
+</html>

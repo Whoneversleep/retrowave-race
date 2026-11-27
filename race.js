@@ -1,0 +1,1416 @@
+'use strict';
+
+const byId = (id) => document.getElementById(id);
+const ctx = byId('race').getContext('2d');
+const hud = Object.fromEntries(['hud', 'hud-dome', 'durability', 'health-lamps', 'speed', 'velocity',
+  'route', 'message', 'charge', 'score', 'multiplier', 'reward', 'reward-title', 'reward-points', 'reward-bonus']
+  .map((id) => [id, byId(id)]));
+const overlay = byId('overlay');
+const gameScreen = byId('game-screen');
+const pauseButton = byId('pause');
+const soundButton = byId('sound');
+const playButton = byId('play');
+
+const WIDTH = 320;
+const HEIGHT = 224;
+const HALF_ROAD = 86;
+const CAMERA_DISTANCE = 75;
+const KM_PER_HOUR = 3.6;
+const CRUISE_LIMIT = 300 / KM_PER_HOUR;
+const TURBO_LIMIT = 350 / KM_PER_HOUR;
+const LIFT_OFF_BRAKE = 40;
+const TRACK_UNITS_PER_METRE = 1.7;
+const CAR_WIDTH_SCALE = 1.4;
+const CAR_DEPTH_SCALE = .56;
+const CONTACT_INSET = 3.1;
+const BRUSH_PADDING = .65;
+const SPARK_LIFE = .38;
+const STEER_RAMP_TIME = .23;
+const ROAD_BAND_LENGTH = 10;
+const LANE_DASH = 10;
+const LANE_REPEAT = 27;
+const REFLECTOR_SPACING = 21.5;
+const SECTION_LENGTH = 1600;
+const EXIT_START = 730;
+const EXIT_CHOICE = 1230;
+const EXIT_TRANSITION = 310;
+const TWO_LANES = HALF_ROAD * 2 / 3;
+const DUSK_DISTANCE = 4900;
+const STEP = 1 / 120;
+const MAX_HITS = 3;
+const HUD_RADIUS = 1.55;
+const HUD_VIEW_DISTANCE = 1.18;
+const OVERTAKES = [
+  { gap: 8, kind: 'close', points: 300, bonus: 2, duration: 1.15 },
+  { gap: 22, kind: 'near', points: 200, bonus: 1, duration: .90, phrase: 'ТЕСНЫЙ ОБГОН' },
+  { gap: Infinity, kind: 'normal', points: 100, bonus: 0, duration: .68, phrase: 'ОБГОН' },
+];
+const CLOSE_PHRASES = [
+  'Чисто.', 'Мимо зеркала.', 'В миллиметре.', 'Без суеты.', 'На острие.',
+  'Холодный расчёт.', 'Точный ход.', 'Ни царапины.', 'Тихо прошёл.', 'Ушёл в ночь.',
+];
+const pointsFormat = new Intl.NumberFormat('ru-RU');
+const keys = new Set();
+const heldCodes = new Set();
+const pointerKeys = new Map();
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const mix = (a, b, amount) => a + (b - a) * amount;
+const smooth = (value) => {
+  const t = clamp(value, 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const pressed = (key) => keys.has(key) || [...pointerKeys.values()].includes(key);
+const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+
+let mode = 'intro';
+let race;
+let lastFrame;
+let accumulated = 0;
+let muted = false;
+let audio;
+let displayedReward;
+let rewardAnimation;
+
+function makeSection(index, entry, seed) {
+  return { entry, seed, side: index % 2 ? -1 : 1, choice: null,
+    bend: mix(65, 125, random(seed + 7)), twist: mix(-48, 48, random(seed + 18)),
+    rise: mix(38, 75, random(46 + index * 22)) };
+}
+
+function roadSection(course, z) {
+  return course[Math.max(0, Math.floor(z / SECTION_LENGTH))] ?? course.at(-1);
+}
+
+function sectionPosition(z) {
+  return Math.max(0, z) % SECTION_LENGTH;
+}
+
+function exitOffset(section, position) {
+  return section.side * (190 * smooth((position - EXIT_START) / (EXIT_CHOICE - EXIT_START))
+    + 145 * smooth((position - EXIT_CHOICE) / 315));
+}
+
+function sectionCenter(section, position, branch) {
+  const angle = Math.PI * position / SECTION_LENGTH;
+  const bends = Math.sin(angle) ** 2 * (section.side * section.bend * Math.sin(2 * angle) + section.twist * Math.sin(4 * angle));
+  return section.entry + bends + branch * exitOffset(section, position);
+}
+
+function nextSection(index, section, branch) {
+  return makeSection(index + 1, sectionCenter(section, SECTION_LENGTH, branch), section.seed + (branch ? 37 : 22));
+}
+
+function center(z, course = race.course) {
+  const section = roadSection(course, z);
+  return sectionCenter(section, sectionPosition(z), section.choice ?? 0);
+}
+
+function roadCurvature(z, course = race.course) {
+  return (center(z + 18, course) + center(z - 18, course) - 2 * center(z, course)) / 324;
+}
+
+function hill(z, course) {
+  const position = sectionPosition(z);
+  const window = Math.sin(Math.PI * position / SECTION_LENGTH) ** 2;
+  return roadSection(course, z).rise * window * Math.exp(-(((position - 490) / 220) ** 2));
+}
+
+function laneLayout(position, branch) {
+  if (branch) return smooth((position - EXIT_START) / 200) * (1 - smooth((position - 1430) / 150));
+  return smooth((position - 225) / 145) * (1 - smooth((position - 600) / 145));
+}
+
+function roadHalf(position, branch) {
+  return mix(HALF_ROAD, TWO_LANES, laneLayout(position, branch));
+}
+
+function branchOffset(course, z, branch) {
+  const section = roadSection(course, z);
+  return (branch - (section.choice ?? 0)) * exitOffset(section, sectionPosition(z));
+}
+
+function laneOffset(car, course = race.course) {
+  return car.x + branchOffset(course, car.z, car.branch ?? 0);
+}
+
+function availableRoads(course, z) {
+  const section = roadSection(course, z);
+  const position = sectionPosition(z);
+  const main = section.choice ?? 0;
+  return position > EXIT_START && position < EXIT_CHOICE + EXIT_TRANSITION ? [main, 1 - main] : [main];
+}
+
+function roadMargin(z, x) {
+  const position = sectionPosition(z);
+  const choice = roadSection(race.course, z).choice;
+  const roads = choice === null ? availableRoads(race.course, z) : [choice];
+  return Math.max(...roads.map(branch => roadHalf(position, branch) - Math.abs(x - branchOffset(race.course, z, branch))));
+}
+
+function trackAdvance(speed, dt, z, x) {
+  const alternate = branchOffset(race.course, z, 1 - (roadSection(race.course, z).choice ?? 0));
+  const laneCenter = Math.abs(x - alternate) < Math.abs(x) ? alternate : 0;
+  const lineLength = clamp(1 - (x - laneCenter) * roadCurvature(z), .90, 1.10);
+  return speed * dt * TRACK_UNITS_PER_METRE / lineLength;
+}
+
+function random(seed) {
+  const value = Math.sin(seed * 81.53 + 0.42) * 43758.5453;
+  return value - Math.floor(value);
+}
+
+function newRace() {
+  return {
+    z: 0, x: 0, v: 0, lateral: 0, yaw: 0, slip: 0, elapsed: 0, countdown: 2.5,
+    heldSteer: 0, steerTime: 0, steerMemory: 0, reversalSlip: 0, cameraZoom: 0, cameraOffset: 0,
+    suspension: { roll: 0, pitch: 0, heave: 0, rollVelocity: 0, pitchVelocity: 0, heaveVelocity: 0 }, sparks: [],
+    boost: 0.55, boosting: false, nextTraffic: 0,
+    course: [makeSection(0, 0, 23), makeSection(1, 0, 45)],
+    traffic: [{ z: 157, x: -44, lane: -.74, v: 22, branch: 0, phase: 0, model: 'hatch', paint: 'amber' }],
+    notice: '', noticeFor: 0,
+    hit: 0, hitsLeft: MAX_HITS, offroad: false, previousBoost: false, braking: false,
+    passes: 0, closePasses: 0, score: 0, multiplier: 1, rewards: [],
+  };
+}
+
+function announce(message, duration = 1.9) {
+  race.notice = message;
+  race.noticeFor = duration;
+}
+
+function start() {
+  race = newRace();
+  setMode('running');
+}
+
+function setMode(nextMode) {
+  mode = nextMode;
+  accumulated = 0;
+  gameScreen.classList.toggle('menu-screen', nextMode === 'intro');
+  overlay.hidden = nextMode === 'running';
+  hud.hud.hidden = nextMode === 'intro';
+  pauseButton.disabled = !['running', 'paused'].includes(nextMode);
+  pauseButton.textContent = nextMode === 'paused' ? 'Продолжить' : 'Пауза';
+  if (nextMode === 'running') {
+    if (document.activeElement === playButton) playButton.blur();
+    return;
+  }
+  clearControls();
+  if (nextMode === 'paused') {
+    setOverlay('ЗАЕЗД ПРИОСТАНОВЛЕН', 'Пауза', '', 'Продолжить');
+  } else if (nextMode === 'lost') {
+    setOverlay('ЗАЕЗД ЗАВЕРШЁН', 'Машина разбита', `${pointsFormat.format(race.score)} очков · Обгоны: ${race.passes}`, 'Повторить');
+  }
+  playButton.focus({ preventScroll: true });
+}
+
+function setOverlay(eyebrow, title, description, action) {
+  const caption = byId('eyebrow');
+  caption.hidden = !eyebrow;
+  caption.textContent = eyebrow;
+  byId('title').textContent = title;
+  const detail = byId('description');
+  detail.hidden = !description;
+  detail.textContent = description;
+  playButton.textContent = action;
+}
+
+function togglePause() {
+  if (mode === 'running') setMode('paused');
+  else if (mode === 'paused') setMode('running');
+}
+
+function spawnTraffic() {
+  // Fixed spacing in course distance keeps each retry comparable.
+  const index = race.nextTraffic;
+  const when = 120 + index * 143;
+  if (race.z < when) return;
+  race.nextTraffic++;
+  const z = race.z + 262 + random(index + 49) * 48;
+  const section = roadSection(race.course, z);
+  const branch = section.choice ?? Number(sectionPosition(z) > EXIT_START + 90 && index % 3 === 0);
+  const lane = Math.floor(random(index + 11) * 3) - 1;
+  race.traffic.push({
+    z, x: lane * roadHalf(sectionPosition(z), branch) * .69, lane, v: 20 + random(index + 51) * 11, branch,
+    model: ['sedan', 'hatch', 'wagon'][index % 3],
+    phase: random(index + 75) * 12, paint: ['amber', 'teal', 'rose', 'cream'][index % 4],
+  });
+}
+
+function chooseRoad(state = race) {
+  const index = Math.floor(state.z / SECTION_LENGTH);
+  const position = sectionPosition(state.z);
+  const section = roadSection(state.course, state.z);
+  if (section.choice !== null || position < EXIT_CHOICE) return;
+  const offset = exitOffset(section, position);
+  const tookExit = Math.abs(state.x - offset) < Math.abs(state.x);
+  section.choice = Number(tookExit);
+  if (tookExit) {
+    state.x -= offset;
+    if (state === race) announce('СЪЕЗД', 1.2);
+  }
+  state.course[index + 1] = nextSection(index, section, section.choice);
+  state.course[index + 2] = nextSection(index + 1, state.course[index + 1], 0);
+}
+
+function update(dt) {
+  if (race.countdown > 0) {
+    race.countdown = Math.max(0, race.countdown - dt);
+    if (!race.countdown) announce('СТАРТ!', 0.8);
+    return;
+  }
+
+  const previousPlayer = { x: race.x, z: race.z };
+  const previousSpeed = race.v;
+  const previousLateral = race.lateral;
+  const gas = pressed('gas');
+  const brake = !gas;
+  const boost = pressed('boost');
+  if (gas && boost && !race.previousBoost && race.boost >= 0.3 && race.v > 10) race.boosting = true;
+  race.previousBoost = boost;
+  race.boosting = race.boosting && boost && race.boost > 0 && !brake;
+  if (race.boosting) race.boost = Math.max(0, race.boost - dt * 0.33);
+
+  const section = roadSection(race.course, race.z);
+  const separation = section.choice === null ? Math.abs(exitOffset(section, sectionPosition(race.z))) : 0;
+  const steer = Number(pressed('right')) - Number(pressed('left'));
+  race.steerTime = steer === race.heldSteer && steer !== 0 ? Math.min(STEER_RAMP_TIME, race.steerTime + dt) : 0;
+  race.heldSteer = steer;
+  const steerInput = steer * mix(.46, 1, smooth(race.steerTime / STEER_RAMP_TIME));
+  const curvature = roadCurvature(race.z);
+  const slide = curvature * race.v ** 2 * 0.73;
+  const surfaceGrip = mix(1, .52, smooth((16 - roadMargin(race.z, race.x)) / 19));
+  const speedLoad = smooth((race.v - 25) / 63);
+  const reversal = smooth((-steer * race.steerMemory - .22) / .60)
+    * smooth((-steer * race.lateral - 12) / 45) * speedLoad;
+  race.steerMemory = mix(race.steerMemory, steer, 1 - Math.exp(-7 * dt));
+  race.reversalSlip = Math.max(reversal, race.reversalSlip * Math.exp(-5 * dt));
+  const pedalLoad = race.boosting ? .24 : brake ? .15 : 0;
+  const cornerLoad = (Math.abs(steer) * .55 + Math.abs(slide) / 38) * speedLoad;
+  const grip = clamp(surfaceGrip * (1 - cornerLoad * .35 - pedalLoad), .34, 1);
+  const steeringAtSpeed = smooth((race.v * KM_PER_HOUR - 60) / 240);
+  const lateralIntent = steerInput * Math.min(99, race.v * 2.15) * mix(1, .90, steeringAtSpeed) * (.8 + grip * .2);
+  const targetLateral = lateralIntent - slide * (1 + (1 - grip) * .4);
+  const slip = clamp((1 - grip) * (cornerLoad + Math.abs(targetLateral - race.lateral) / 85) + race.reversalSlip * .43, 0, 1);
+  race.slip = mix(race.slip, slip, 1 - Math.exp(-6 * dt));
+  const lateralGrip = grip * (1 - race.reversalSlip * .43);
+  race.lateral = mix(race.lateral, targetLateral, 1 - Math.exp(-8 * lateralGrip * dt));
+  const rolling = clamp(race.v * KM_PER_HOUR / 48, 0, 1);
+  const steeringAngle = steerInput * mix(.42, .15, steeringAtSpeed);
+  const sidewaysMotion = clamp((race.lateral - lateralIntent) / 100, -.55, .55);
+  const heading = rolling * (steeringAngle + sidewaysMotion * .16 + steer * race.reversalSlip * .10);
+  race.yaw = mix(race.yaw, heading, 1 - Math.exp(-19 * dt));
+  race.x = clamp(race.x + race.lateral * dt, -HALF_ROAD - separation - 60, HALF_ROAD + separation + 60);
+
+  race.offroad = roadMargin(race.z, race.x) < 3;
+  let acceleration = gas ? mix(25, 14, smooth(race.v / CRUISE_LIMIT)) : -LIFT_OFF_BRAKE;
+  if (race.boosting) acceleration += 31;
+  if (gas) acceleration -= race.slip * 5;
+  if (race.offroad) acceleration = Math.min(acceleration, race.v > 32 ? -39 : 9);
+  const limit = race.boosting ? TURBO_LIMIT : CRUISE_LIMIT;
+  if (race.v > limit) acceleration = Math.min(acceleration, -25);
+  race.v = clamp(race.v + acceleration * dt, 0, Math.max(limit, race.v));
+  race.braking = brake && previousSpeed > .5;
+  const appliedAcceleration = (race.v - previousSpeed) / dt;
+  const zoom = -.052 * clamp(appliedAcceleration / 46, -1, 1);
+  race.cameraZoom = mix(race.cameraZoom, zoom, 1 - Math.exp(-5 * dt));
+  const cameraOffset = rolling * (steerInput * 7 + clamp(race.lateral / 17, -5, 5));
+  race.cameraOffset = mix(race.cameraOffset, cameraOffset, 1 - Math.exp(-4 * dt));
+  race.z += trackAdvance(race.v, dt, race.z, race.x);
+  race.elapsed += dt;
+  race.hit = Math.max(0, race.hit - dt);
+  race.noticeFor = Math.max(0, race.noticeFor - dt);
+  const reward = race.rewards[0];
+  if (reward) {
+    reward.remaining -= dt;
+    if (reward.remaining <= 0) race.rewards.shift();
+  }
+  for (const spark of race.sparks) spark.age += dt;
+  race.sparks = race.sparks.filter((spark) => spark.age < SPARK_LIFE);
+  updateSuspension(dt, appliedAcceleration, (race.lateral - previousLateral) / dt);
+
+  spawnTraffic();
+  updateVehicles(dt, previousPlayer);
+  chooseRoad();
+  if (!race.hitsLeft) setMode('lost');
+}
+
+function updateSuspension(dt, acceleration, lateralAcceleration) {
+  const suspension = race.suspension;
+  const rolling = smooth(race.v / 30);
+  const roadTexture = Math.sin(race.z * .12) * .58 + Math.sin(race.z * .32) * .42;
+  const heave = roadTexture * rolling * (race.offroad ? 1.45 : .42);
+  const roll = -clamp(lateralAcceleration / 340 + race.lateral / 310, -1, 1) * .064;
+  const pitch = clamp(acceleration / 45, -1, 1) * .087;
+  for (const [axis, target] of [['heave', heave], ['roll', roll], ['pitch', pitch]]) {
+    const velocity = `${axis}Velocity`;
+    suspension[velocity] += (105 * (target - suspension[axis]) - 13 * suspension[velocity]) * dt;
+    suspension[axis] += suspension[velocity] * dt;
+  }
+}
+
+function footprint(model, yaw = 0) {
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  return { model, right: [cos, -sin], forward: [sin, cos] };
+}
+
+function radiusOn(car, axis, inset = 0) {
+  const [x, z] = axis;
+  return Math.abs(car.right[0] * x + car.right[1] * z) * (car.model.width - .6 - inset)
+    + Math.abs(car.forward[0] * x + car.forward[1] * z) * (car.model.length - .8);
+}
+
+// Sweep the two oriented footprints along the relative motion of this tick.
+function sweptContact(playerBox, carBox, previousPlayer, previousCar, car, inset = 0) {
+  const x0 = (previousPlayer.x - previousCar.x) / CAR_WIDTH_SCALE;
+  const z0 = (previousPlayer.z - previousCar.z) / CAR_DEPTH_SCALE;
+  const x1 = (race.x - laneOffset(car)) / CAR_WIDTH_SCALE;
+  const z1 = (race.z - car.z) / CAR_DEPTH_SCALE;
+  let enter = -Infinity;
+  let exit = 1;
+  let contact;
+  let nearest;
+  for (const axis of [playerBox.right, playerBox.forward, carBox.right, carBox.forward]) {
+    const [x, z] = axis;
+    const radius = radiusOn(playerBox, axis, inset) + radiusOn(carBox, axis, inset);
+    const start = x0 * x + z0 * z;
+    const end = x1 * x + z1 * z;
+    const motion = end - start;
+    const clearance = radius - Math.abs(start);
+    if (!nearest || clearance < nearest.clearance) nearest = { axis, radius, start, end, clearance };
+    if (Math.abs(motion) < 1e-6) {
+      if (clearance < 0) return null;
+      continue;
+    }
+    const first = (-radius - start) / motion;
+    const last = (radius - start) / motion;
+    const enters = Math.min(first, last);
+    if (enters > enter) {
+      enter = enters;
+      contact = { axis, radius, end, start: -Math.sign(motion) * radius };
+    }
+    exit = Math.min(exit, Math.max(first, last));
+    if (enter > exit || exit < 0) return null;
+  }
+  return enter < 0 ? nearest : contact;
+}
+
+function resolveContact(car, contact, sideGap, width) {
+  const sign = Math.sign(contact.start) || -1;
+  const [x, z] = contact.axis.map((value) => value * sign);
+  const overlap = Math.max(0, contact.radius - contact.end * sign + .16);
+  race.x += x * overlap * CAR_WIDTH_SCALE;
+  race.z += z * overlap * CAR_DEPTH_SCALE;
+  const closing = race.v - car.v;
+  if (!car.contact) {
+    car.touched = true;
+    race.hit = .54;
+    race.hitsLeft = Math.max(0, race.hitsLeft - 1);
+    announce(`ПРОЧНОСТЬ  ${race.hitsLeft}/${MAX_HITS}`, .85);
+    race.boosting = false;
+    const sideImpact = Math.abs(x) > .58 || Math.abs(sideGap) > width * .48;
+    const spin = sideImpact && (closing > 19 || Math.abs(race.lateral) > 45);
+    race.suspension.rollVelocity += x * .90;
+    race.suspension.pitchVelocity += z * Math.min(.88, Math.max(0, closing) / 45);
+    if (!car.impact) {
+      const direction = sideGap > 0 ? -1 : 1;
+      car.impact = { elapsed: 0, cruise: car.v, spin, direction, startX: car.x };
+    }
+    if (sideImpact) {
+      race.lateral = Math.sign(sideGap || x) * (spin ? 48 : 31);
+      race.v *= spin ? .81 : .90;
+    }
+  }
+  if (z < -.46) race.v = Math.min(race.v, Math.max(0, car.v - 2));
+}
+
+function brushTraffic(car, sideGap, gap) {
+  car.touched = true;
+  const side = sideGap < 0 ? 1 : -1;
+  race.suspension.rollVelocity -= side * 1.35;
+  race.suspension.heaveVelocity += 4.6;
+  race.sparks.push({ side, alongCar: clamp(gap / 8, -1, 1), age: 0, seed: race.z });
+}
+
+function scoreOvertake(clearance) {
+  const tier = OVERTAKES.find((zone) => clearance <= zone.gap);
+  const points = tier.points * race.multiplier;
+  const phrase = tier.phrase ?? CLOSE_PHRASES[race.closePasses++ % CLOSE_PHRASES.length];
+  race.score += points;
+  race.multiplier += tier.bonus;
+  race.passes++;
+  if (clearance < 13) race.boost = Math.min(1, race.boost + .27);
+  race.rewards.push({ kind: tier.kind, phrase, points, bonus: tier.bonus, remaining: tier.duration });
+  playOvertakeSound(tier.kind);
+}
+
+function updateVehicles(dt, previousPlayer) {
+  const playerBox = footprint(carModels.sport, race.yaw);
+  for (const car of race.traffic) {
+    const previousCar = { x: laneOffset(car), z: car.z };
+    const carSection = roadSection(race.course, car.z);
+    const position = sectionPosition(car.z);
+    if (car.impact) updateTrafficImpact(car, dt);
+    else car.x = trafficLane(car, position);
+    car.z += trackAdvance(car.v, dt, car.z, laneOffset(car));
+    if (carSection !== roadSection(race.course, car.z)) {
+      car.arrival = { index: Math.floor(car.z / SECTION_LENGTH), branch: car.branch ?? 0 };
+      car.branch = 0;
+    }
+    const delta = car.z - race.z;
+    const sideGap = race.x - laneOffset(car);
+    if (Math.abs(delta) > 36 && Math.abs(previousCar.z - previousPlayer.z) > 36
+        && Math.sign(delta) === Math.sign(previousCar.z - previousPlayer.z)) {
+      car.contact = false;
+      car.brushed = false;
+      continue;
+    }
+    const playerSection = roadSection(race.course, race.z);
+    const playerPosition = sectionPosition(race.z);
+    const exit = exitOffset(playerSection, playerPosition);
+    if (playerSection === carSection && Math.abs(exit) > roadHalf(playerPosition, 0) + roadHalf(playerPosition, 1)) {
+      const playerBranch = playerSection.choice ?? Number(Math.abs(race.x - exit) < Math.abs(race.x));
+      if ((car.branch ?? 0) !== playerBranch) continue;
+    }
+    const carBox = footprint(carModels[car.model ?? 'sedan'], car.yaw);
+    const width = (radiusOn(playerBox, [1, 0]) + radiusOn(carBox, [1, 0])) * CAR_WIDTH_SCALE;
+    const brush = sweptContact(playerBox, carBox, previousPlayer, previousCar, car, -BRUSH_PADDING);
+    const contact = brush && sweptContact(playerBox, carBox, previousPlayer, previousCar, car, CONTACT_INSET);
+    if (contact) resolveContact(car, contact, sideGap, width);
+    else if (brush && !car.brushed && !car.contact) brushTraffic(car, sideGap, delta);
+    const length = (radiusOn(playerBox, [0, 1]) + radiusOn(carBox, [0, 1])) * CAR_DEPTH_SCALE;
+    const stillNear = Math.abs(sideGap) < width + 5 + BRUSH_PADDING * 2 * CAR_WIDTH_SCALE && Math.abs(delta) < length + 4;
+    car.contact = Boolean(contact) || (car.contact && stillNear);
+    car.brushed = Boolean(brush) || (car.brushed && stillNear);
+    if (car.passed) continue;
+    if (previousCar.z - previousPlayer.z > length) car.passStarted = true;
+    if (!car.passStarted) continue;
+    if (Math.abs(delta) <= length) {
+      const clearance = Math.max(0, Math.abs(sideGap) - width);
+      car.passClearance = Math.min(car.passClearance ?? Infinity, clearance);
+    }
+    if (delta < -length) {
+      car.passed = true;
+      if (!car.touched && Number.isFinite(car.passClearance) && race.hitsLeft > 0) scoreOvertake(car.passClearance);
+    }
+  }
+  race.traffic = race.traffic.filter((car) => {
+    if (car.z < race.z - 55 || car.z > race.z + 1150) return false;
+    const index = Math.floor(car.z / SECTION_LENGTH);
+    const section = roadSection(race.course, car.z);
+    const retiredAt = index * SECTION_LENGTH + EXIT_CHOICE + EXIT_TRANSITION;
+    if (section.choice !== null && car.branch !== section.choice && race.z >= retiredAt) return false;
+    const previous = race.course[index - 1];
+    return !car.arrival || !previous || previous.choice === null || car.arrival.branch === previous.choice
+      || race.z < retiredAt - SECTION_LENGTH;
+  });
+}
+
+function trafficLane(car, position) {
+  const narrowing = laneLayout(position, car.branch);
+  const lane = mix(car.lane * .66, (car.lane < 0 ? -.50 : .50), narrowing);
+  return lane * roadHalf(position, car.branch) + Math.sin(race.elapsed * .7 + car.phase) * 5;
+}
+
+function updateTrafficImpact(car, dt) {
+  const impact = car.impact;
+  impact.elapsed += dt;
+  if (impact.spin) {
+    car.v = Math.max(0, car.v - 46 * dt);
+    const targetX = clamp(impact.startX + impact.direction * 55, -HALF_ROAD - 12, HALF_ROAD + 12);
+    car.x = mix(impact.startX, targetX, smooth(impact.elapsed / .96));
+    car.yaw = impact.direction * Math.PI * smooth(impact.elapsed / .72);
+    car.braking = car.v > 0;
+  } else if (impact.elapsed < .66) {
+    car.v = Math.max(impact.cruise * .36, car.v - 39 * dt);
+    car.braking = true;
+  } else {
+    car.v = Math.min(impact.cruise, car.v + 14 * dt);
+    const lane = trafficLane(car, sectionPosition(car.z));
+    car.x = mix(car.x, lane, 1 - Math.exp(-4 * dt));
+    car.braking = false;
+    if (car.v === impact.cruise) car.impact = null;
+  }
+}
+
+function rect(color, x, y, width, height) {
+  ctx.fillStyle = color;
+  ctx.fillRect(Math.round(x), Math.round(y), Math.ceil(width), Math.ceil(height));
+}
+
+function polygon(color, points) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (const [x, y] of points) ctx.lineTo(Math.round(x), Math.round(y));
+  ctx.closePath();
+  ctx.fill();
+}
+
+const skyColors = [
+  ['#352350', '#242047'], ['#53315f', '#362650'], ['#783966', '#50295b'],
+  ['#9d4673', '#693460'], ['#c65578', '#813765'], ['#df6a83', '#a9426d'],
+  ['#f08788', '#c05476'], ['#fa9a86', '#df6e85'], ['#ffaf8e', '#ed8c91'],
+];
+
+function sky(z, bend, light) {
+  for (let i = 0; i < skyColors.length; i++) {
+    const [day, dusk] = skyColors[i];
+    rect(day, 0, i * 12, WIDTH, 12);
+    ctx.globalAlpha = light;
+    rect(dusk, 0, i * 12, WIDTH, 12);
+    ctx.globalAlpha = 1;
+  }
+  for (let i = 0; i < 39; i++) {
+    const x = random(i + 925) * WIDTH;
+    const y = random(i + 551) * 52;
+    ctx.globalAlpha = (0.2 + light * 0.75) * (0.35 + random(i + 95) * 0.65);
+    rect('#ffceba', x, y, i % 13 === 0 ? 2 : 1, 1);
+  }
+  ctx.globalAlpha = 1;
+  const sunX = Math.round(228 - bend * 28);
+  const sunY = Math.round(60 + light * 19);
+  for (let y = -35; y <= 35; y++) {
+    if (y > 1 && y % 8 >= 5) continue;
+    const radius = Math.floor(Math.sqrt(36 ** 2 - y ** 2));
+    rect(y < -10 ? '#ffd192' : y < 10 ? '#ffaf8d' : '#ff879a', sunX - radius, sunY + y, radius * 2, 1);
+  }
+  rect('#e28691', 0, 94, WIDTH, 13);
+  for (let i = 0; i < 23; i++) {
+    const x = ((random(i + 64) * 350 - z * 0.025) % 350 + 350) % 350;
+    rect(i % 2 ? '#f9a49c' : '#a96183', x - 12, 96 + random(i + 76) * 11, 5 + random(i + 18) * 24, 1);
+  }
+  mountains(z, bend, 0.028, 91, '#713f6e', 0);
+  mountains(z, bend, 0.07, 102, '#462b59', 19);
+}
+
+function mountains(z, bend, speed, y, color, seed) {
+  const shift = z * speed + bend * 33;
+  const first = Math.floor(shift / 20);
+  const points = [[-22, 111]];
+  for (let i = 0; i < 19; i++) {
+    const x = (first + i) * 20 - shift;
+    const height = 3 + random(first + i + seed) * (seed ? 12 : 23);
+    points.push([x, y - height]);
+  }
+  points.push([WIDTH + 30, 111]);
+  polygon(color, points);
+}
+
+function projection(z, scene) {
+  const distance = z - scene.z;
+  const k = 92 * scene.zoom * scene.pedalZoom / (distance + CAMERA_DISTANCE * scene.zoom);
+  const position = sectionPosition(z);
+  const index = Math.max(0, Math.floor(z / SECTION_LENGTH));
+  const section = roadSection(scene.course, z);
+  const roadCenter = center(z, scene.course);
+  const x = WIDTH / 2 + (roadCenter - scene.center - scene.bearing * distance - scene.x) * k;
+  const y = scene.horizon + (76 + scene.height - hill(z, scene.course)) * k;
+  const exitOpacity = smooth((position - EXIT_START) / 90);
+  const road = (route, branch, opacity, parent = -1) => {
+    const offset = (sectionCenter(route, position, branch) - roadCenter) * k;
+    const width = roadHalf(position, branch) * k;
+    let roadX = x + offset;
+    const leaving = scene.departure > 0 && parent === scene.abandoned;
+    if (leaving) {
+      const side = scene.departureSide;
+      const outside = side < 0 ? -width - 12 : WIDTH + width + 12;
+      const distanceToEdge = Math.max(WIDTH * .62, (outside - roadX) * side);
+      const bend = smooth((distance + 40) / 650);
+      const progress = scene.departure * (1 + (1 - scene.departure) * bend * .25);
+      roadX += side * distanceToEdge * progress;
+    }
+    const sceneryWeight = leaving ? opacity * (1 - scene.departure) : opacity;
+    return { x: roadX, y, offset, width, opacity, sceneryWeight, narrowing: laneLayout(position, branch),
+      dropSide: branch ? -route.side : route.side };
+  };
+  let primary = 0;
+  let roads;
+  if (index === scene.index) {
+    primary = scene.chosen;
+    roads = [road(section, 0, 1, 0), road(section, 1, exitOpacity, 1)];
+  } else if (index === scene.index + 1) {
+    primary = scene.chosen;
+    // The road slots match across the section boundary for both choices.
+    roads = [road(scene.next[0], 0, 1, 0), road(scene.next[1], 0, 1, 1),
+      road(scene.next[0], 1, exitOpacity, 0), road(scene.next[1], 1, exitOpacity, 1)];
+  } else {
+    roads = [road(section, section.choice ?? 0, 1)];
+  }
+  return { x, y, k, z, roads, primary, index, scene };
+}
+
+function outerEdge(point, side) {
+  const main = point.roads[point.primary];
+  const edge = main.offset * side + main.width;
+  return Math.max(edge, ...point.roads.map(road => mix(edge, road.offset * side + road.width, road.sceneryWeight)));
+}
+
+function ribbon(color, a, b, centerA, centerB, halfA, halfB) {
+  polygon(color, [[a.x + centerA - halfA, a.y], [a.x + centerA + halfA, a.y],
+    [b.x + centerB + halfB, b.y], [b.x + centerB - halfB, b.y]]);
+}
+
+function laneDivider(road, ending) {
+  const lane = road.width * .92 / 3;
+  if (ending) return road.dropSide * mix(lane, road.width * .92, road.narrowing);
+  return -road.dropSide * lane * (1 - road.narrowing);
+}
+
+function drawLaneDashes(a, b, near, far, paint, opacity) {
+  const startOfCycle = Math.floor(a.z / LANE_REPEAT) * LANE_REPEAT;
+  for (let cycle = startOfCycle; cycle < b.z; cycle += LANE_REPEAT) {
+    const start = Math.max(a.z, cycle);
+    const stop = Math.min(b.z, cycle + LANE_DASH);
+    if (stop <= start) continue;
+    const from = (start - a.z) / (b.z - a.z);
+    const to = (stop - a.z) / (b.z - a.z);
+    const head = { x: mix(near.x, far.x, from), y: mix(a.y, b.y, from) };
+    const tail = { x: mix(near.x, far.x, to), y: mix(a.y, b.y, to) };
+    const startWidth = mix(a.k, b.k, from) * .79;
+    const endWidth = mix(a.k, b.k, to) * .79;
+    for (const ending of [false, true]) {
+      const fade = ending ? 1 - smooth((mix(near.narrowing, far.narrowing, (from + to) / 2) - .56) / .44) : 1;
+      if (fade < .03) continue;
+      const dividerA = laneDivider(near, ending);
+      const dividerB = laneDivider(far, ending);
+      ctx.globalAlpha = opacity * fade;
+      ribbon(paint, head, tail, mix(dividerA, dividerB, from), mix(dividerA, dividerB, to), startWidth, endWidth);
+    }
+  }
+}
+
+function drawHatchedIsland(a, b, first, second) {
+  const near = [a.roads[first], a.roads[second]];
+  const far = [b.roads[first], b.roads[second]];
+  if ([...near, ...far].some(road => !road)) return;
+  const opacity = Math.min(...near.map((road, i) => (road.opacity + far[i].opacity) / 2));
+  if (opacity < .12) return;
+
+  const edges = ([roadA, roadB]) => {
+    const [left, right] = roadA.x < roadB.x ? [roadA, roadB] : [roadB, roadA];
+    return [left.x + left.width * .92, right.x - right.width * .92];
+  };
+  const [leftA, rightA] = edges(near);
+  const [leftB, rightB] = edges(far);
+  const gapA = rightA - leftA;
+  const gapB = rightB - leftB;
+  if (gapA <= 0 || gapB <= 0) return;
+  const gap = (gapA / a.k + gapB / b.k) / 2;
+  const fade = opacity * smooth(gap / 5) * (1 - smooth((gap - 28) / 27));
+  if (fade < .04) return;
+  ctx.globalAlpha = fade;
+  polygon('#474050', [[leftA, a.y], [rightA, a.y], [rightB, b.y], [leftB, b.y]]);
+
+  const run = 11;
+  const period = 18;
+  const leftExit = near[1].x < near[0].x;
+  for (let stripe = Math.floor((a.z - run) / period) * period; stripe < b.z + 2; stripe += period) {
+    const start = Math.max(a.z, stripe - 1.5);
+    const stop = Math.min(b.z, stripe + run + 1.5);
+    if (stop <= start) continue;
+    const edgeAt = (z, direction) => {
+      const slice = (z - a.z) / (b.z - a.z);
+      const across = clamp((z - stripe + direction * 1.5) / run, 0, 1);
+      return [mix(mix(leftA, leftB, slice), mix(rightA, rightB, slice), leftExit ? 1 - across : across), mix(a.y, b.y, slice)];
+    };
+    polygon('#d9c6c4', [edgeAt(start, -1), edgeAt(start, 1), edgeAt(stop, 1), edgeAt(stop, -1)]);
+  }
+}
+
+function drawRoad(a, b, light) {
+  if (Math.round(a.y) <= Math.round(b.y)) return;
+  const band = Math.floor(a.z / ROAD_BAND_LENGTH) % 2 === 0;
+  rect(band ? '#332347' : '#302140', 0, b.y, WIDTH, a.y - b.y + 1);
+  const shoulder = light > .55 ? '#4a4059' : '#5c485c';
+  const pavement = light > .55 ? (band ? '#36314a' : '#38334c') : (band ? '#41394c' : '#433b4e');
+  const edgePaint = light > .55 ? '#d5c7d4' : '#e5d4cf';
+  const lanePaint = light > .55 ? '#bfb3c3' : '#d4c1c0';
+  for (let slot = a.roads.length - 1; slot >= 0; slot--) {
+    const near = a.roads[slot];
+    const far = b.roads[slot];
+    if (!far) continue;
+    if ((near.x + near.width < 0 && far.x + far.width < 0)
+        || (near.x - near.width > WIDTH && far.x - far.width > WIDTH)) continue;
+    const opacity = (near.opacity + far.opacity) / 2;
+    if (opacity <= .04) continue;
+    ctx.globalAlpha = opacity;
+    ribbon(shoulder, near, far, 0, 0, near.width, far.width);
+    ribbon(pavement, near, far, 0, 0, near.width * .92, far.width * .92);
+    for (const side of [-1, 1]) {
+      ribbon(edgePaint, near, far, side * near.width * .92, side * far.width * .92, a.k * .86, b.k * .86);
+    }
+    drawLaneDashes(a, b, near, far, lanePaint, opacity);
+  }
+  const position = sectionPosition(a.z);
+  if (a.index === b.index && position > EXIT_START && position < EXIT_CHOICE) {
+    if (a.roads.length === 2) drawHatchedIsland(a, b, 0, 1);
+    if (a.roads.length === 4) {
+      drawHatchedIsland(a, b, 0, 2);
+      drawHatchedIsland(a, b, 1, 3);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+const paints = {
+  player: ['#702445', '#c83153', '#f46675'],
+  amber: ['#74455a', '#b57359', '#e4ae77'], teal: ['#164d61', '#427d8b', '#86b0ae'],
+  rose: ['#604357', '#966473', '#ce94a0'], cream: ['#60536c', '#948d88', '#ddd1ac'],
+};
+
+// The roof, deck, wheelbase and fascia describe each body independently of its paint.
+const carModels = {
+  sport: { width: 11.8, length: 14, wheelbase: 17.8, belt: 6.1, nose: 4.4, roof: 11.0, cabinBack: -7.8, cabinFront: 7.5, roofBack: -2.2, roofFront: 2.8, cabinWidth: .76 },
+  hatch: { width: 9.7, length: 12, wheelbase: 15.5, belt: 7.3, nose: 6.2, roof: 14.3, cabinBack: -11, cabinFront: 6.4, roofBack: -8.2, roofFront: 2.4, cabinWidth: .89 },
+  sedan: { width: 10.5, length: 15.4, wheelbase: 19.7, belt: 7.1, nose: 6.6, roof: 13.7, cabinBack: -9.4, cabinFront: 7.2, roofBack: -4.8, roofFront: 3.1, cabinWidth: .88 },
+  wagon: { width: 10.6, length: 16.1, wheelbase: 19.3, belt: 7.4, nose: 6.8, roof: 14.6, cabinBack: -15.0, cabinFront: 7.0, roofBack: -13.4, roofFront: 3.0, cabinWidth: .91 },
+};
+
+function drawCar(x, y, size, paint, { model = 'sedan', brake = false, boost = false, yaw = 0, suspension } = {}) {
+  const [shade, body, highlight] = paints[paint];
+  const car = carModels[model];
+  const { width, length, belt, nose } = car;
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  const rear = cos >= 0;
+  const side = sin >= 0 ? 1 : -1;
+  let sprungBody;
+  // Project every part around the same vertical axis, including wheels and lights.
+  const shape = (color, points) => polygon(color, points.map(([wide, depth, height]) => [
+    x + (wide * cos + depth * sin) * size,
+    y - ((depth * cos - wide * sin) * .38 + height + 3
+      + (sprungBody ? sprungBody.heave + wide * sprungBody.roll + depth * sprungBody.pitch : 0)) * size,
+  ]));
+  const level = (wide, back, front, height, offset = 0, frontHeight = height, frontWidth = wide) => [
+    [offset - wide, back, height], [offset + wide, back, height],
+    [offset + frontWidth, front, frontHeight], [offset - frontWidth, front, frontHeight],
+  ];
+  const shell = (base, top, roof, side, tail, nose = tail) => {
+    shape(roof, top);
+    if (sin > .015) shape(side, [base[1], base[2], top[2], top[1]]);
+    if (sin < -.015) shape(side, [base[0], base[3], top[3], top[0]]);
+    if (rear) shape(tail, [base[0], base[1], top[1], top[0]]);
+    else shape(nose, [base[2], base[3], top[3], top[2]]);
+  };
+  const panel = (color, left, right, low, high, depth) => shape(color, [
+    [left, depth, low], [right, depth, low], [right, depth, high], [left, depth, high],
+  ]);
+  const glass = (lowerLeft, lowerRight, upperRight, upperLeft, color) => {
+    const point = (along, up) => lowerLeft.map((value, i) => mix(
+      mix(value, lowerRight[i], along), mix(upperLeft[i], upperRight[i], along), up));
+    shape(color, [point(.075, .17), point(.925, .17), point(.91, .91), point(.09, .91)]);
+  };
+
+  shape('#21182b', level(width + 1, -length, length, -.6));
+  for (const axle of [-car.wheelbase / 2, car.wheelbase / 2]) {
+    for (const wheel of [-(width - 1.15), width - 1.15]) {
+      shell(level(1.7, axle - 2.6, axle + 2.6, 0, wheel), level(1.7, axle - 2.6, axle + 2.6, 4.1, wheel),
+        '#302737', '#241d30', '#201926');
+    }
+  }
+  sprungBody = suspension;
+  const sport = model === 'sport';
+  const bumper = model === 'sedan' ? '#b7aab3' : '#3b2e42';
+  shell(level(width * .93, -length, length, 2.25),
+    level(width, -length, length, belt, 0, nose, width * (sport ? .85 : .97)), highlight, body, shade);
+  if (sport) {
+    const deck = (depth) => mix(belt, nose, (depth + length) / (length * 2));
+    for (const vent of [-5.4, 5.4]) {
+      for (const depth of [-10.8, -9.3]) {
+        shape(shade, [[vent - 2.2, depth, deck(depth)], [vent + 2.2, depth, deck(depth)],
+          [vent + 2.2, depth + .65, deck(depth + .65)], [vent - 2.2, depth + .65, deck(depth + .65)]]);
+      }
+    }
+  }
+  const base = level(width * car.cabinWidth, car.cabinBack, car.cabinFront, belt - .12);
+  const roof = level(width * car.cabinWidth * .85, car.roofBack, car.roofFront, car.roof);
+  shell(base, roof, highlight, body, body);
+  if (rear) glass(base[0], base[1], roof[1], roof[0], '#362c49');
+  else glass(base[3], base[2], roof[2], roof[3], '#64506c');
+  if (Math.abs(sin) > .035) {
+    const back = side > 0 ? 1 : 0;
+    const front = side > 0 ? 2 : 3;
+    glass(base[back], base[front], roof[front], roof[back], '#493b57');
+    const pillar = model === 'wagon' ? .56 : .48;
+    const edge = (a, b, fraction) => a.map((value, i) => mix(value, b[i], fraction));
+    shape(body, [edge(base[back], base[front], pillar - .026), edge(base[back], base[front], pillar + .026),
+      edge(roof[back], roof[front], pillar + .026), edge(roof[back], roof[front], pillar - .026)]);
+    shape(bumper, [[side * width * .96, -length + 1, 3.3], [side * width * .92, length - 1, 3.3],
+      [side * width * .92, length - 1, 3.8], [side * width * .96, -length + 1, 3.8]]);
+  }
+
+  const end = rear ? -length : length;
+  if (rear) {
+    panel('#33243a', -width * .94, width * .94, 3.25, belt - .34, end);
+    const lamps = brake ? '#ffaba0' : '#f45c6e';
+    if (sport) {
+      for (const lamp of [-8.7, -5.8, 5.8, 8.7]) {
+        shape(lamps, [[lamp - 1.1, end, 4.65], [lamp - .62, end, 5.55], [lamp + .62, end, 5.55],
+          [lamp + 1.1, end, 4.65], [lamp + .62, end, 3.74], [lamp - .62, end, 3.74]]);
+      }
+      panel(highlight, -width * .96, width * .96, belt - .37, belt, end);
+    } else {
+      const inner = model === 'wagon' ? .73 : .60;
+      panel(lamps, -width * .9, -width * inner, 4, belt - .52, end);
+      panel(lamps, width * inner, width * .9, 4, belt - .52, end);
+      panel('#eca473', -width * .90, -width * inner, belt - 1.12, belt - .50, end);
+      panel('#eca473', width * inner, width * .90, belt - 1.12, belt - .50, end);
+    }
+    panel('#f4dca6', -1.8, 1.8, 3.58, 4.55, end);
+  } else {
+    panel('#302736', -width * .79, width * .79, 3.24, nose - .25, end);
+    panel('#ffe3ab', -width * .76, -width * .45, nose - 1.32, nose - .35, end);
+    panel('#ffe3ab', width * .45, width * .76, nose - 1.32, nose - .35, end);
+  }
+  panel(bumper, -width * .9, width * .9, 2.35, 3.15, end);
+  if (sport && rear) {
+    panel('#211927', -8.6, -6.8, 1.38, 2.18, end);
+    panel('#211927', 6.8, 8.6, 1.38, 2.18, end);
+  }
+  if (sport && boost) {
+    const flame = 7 + random(race.z) * 6;
+    for (const exhaust of [-7.8, 7.8]) {
+      shape('#ff769e', [[exhaust - 1.5, -length, 1], [exhaust + 1.5, -length, 1], [exhaust, -length - flame, .6]]);
+      shape('#ffd498', [[exhaust - .7, -length, 1], [exhaust + .7, -length, 1], [exhaust, -length - flame * .6, .7]]);
+    }
+  }
+}
+
+function palm(x, y, size, seed) {
+  const w = size * (seed % 2 ? 0.24 : -0.24);
+  const topX = x + w;
+  const topY = y - size;
+  polygon('#301e43', [[x - size * .045, y], [x + size * .05, y], [topX + 1, topY], [topX - 1, topY]]);
+  for (let i = 0; i < 6; i++) {
+    const direction = i < 3 ? -1 : 1;
+    const fan = i % 3;
+    polygon('#352045', [[topX, topY + 2], [topX + direction * size * (.19 + fan * .07), topY - size * (.24 - fan * .12)],
+      [topX + direction * size * (.30 + fan * .09), topY + size * (-.05 + fan * .12)],
+      [topX + direction * size * .18, topY + size * (.01 + fan * .05)]]);
+  }
+}
+
+function drawLandmark(mark, point) {
+  const { x, y, k } = point;
+  if (mark.type === 'reflectors') {
+    for (const [index, road] of point.roads.entries()) {
+      if (road.opacity <= .08) continue;
+      for (const side of [-1, 1]) {
+        const post = road.x + side * (road.width + 8 * k);
+        if (post < -2 * k || post > WIDTH) continue;
+        // Where branches still overlap, keep posts clear of the neighbouring pavement.
+        const covered = point.roads.some((other, otherIndex) => {
+          if (other === road || other.opacity <= .18) return false;
+          if (Math.abs(post - other.x) <= other.width) return true;
+          const otherPost = other.x + side * (other.width + 8 * k);
+          const outside = (otherPost - post) * side;
+          return outside < 9 * k && (outside > 0 || (outside === 0 && otherIndex < index));
+        });
+        if (covered) continue;
+        ctx.globalAlpha = road.opacity;
+        rect('#6c5474', post, y - 10 * k, 2 * k, 10 * k);
+        rect('#ffd0a0', post, y - 10 * k, 2 * k, 3 * k);
+      }
+    }
+    ctx.globalAlpha = 1;
+    return;
+  }
+  if (mark.type === 'lyric') {
+    const boardWidth = 124 * k;
+    const boardHeight = 40 * k;
+    const left = x + mark.side * (outerEdge(point, mark.side) + 17 * k + boardWidth / 2) - boardWidth / 2;
+    const top = y - 64 * k;
+    rect('#573850', left + boardWidth * .22, top + boardHeight, 4 * k, y - top - boardHeight);
+    rect('#573850', left + boardWidth * .75, top + boardHeight, 4 * k, y - top - boardHeight);
+    rect('#aa597b', left, top, boardWidth, boardHeight);
+    rect('#271b38', left + 2 * k, top + 2 * k, boardWidth - 4 * k, boardHeight - 4 * k);
+    rect('#673754', left + 6 * k, top + boardHeight / 2, boardWidth - 12 * k, 1);
+    if (k >= .30) {
+      ctx.fillStyle = mark.ink;
+      ctx.font = `bold ${Math.max(5, Math.round(15 * k))}px monospace`;
+      ctx.textAlign = 'center';
+      ctx.fillText(mark.lines[0], left + boardWidth / 2, top + 16 * k, boardWidth - 9 * k);
+      ctx.fillText(mark.lines[1], left + boardWidth / 2, top + 34 * k, boardWidth - 9 * k);
+    }
+    return;
+  }
+  if (mark.type === 'palm') {
+    const side = mark.seed % 3 === 0 ? -1 : 1;
+    palm(x + side * (outerEdge(point, side) + (15 + random(mark.seed) * 46) * k), y, (37 + random(mark.seed + 6) * 37) * k, mark.seed);
+    return;
+  }
+  if (mark.type === 'crane') {
+    const tower = x + outerEdge(point, 1) + 31 * k;
+    const top = y - 83 * k;
+    rect('#3a254b', tower, top, 7 * k, y - top);
+    polygon('#3a254b', [[tower - 38 * k, top + 21 * k], [tower, top], [tower + 28 * k, top],
+      [tower + 28 * k, top + 5 * k], [tower, top + 5 * k]]);
+    rect('#664366', tower - 29 * k, top + 16 * k, k, 29 * k);
+    rect('#ed8592', tower + 24 * k, top, 3 * k, 2 * k);
+    return;
+  }
+  if (mark.type === 'fork') {
+    const size = k * 30;
+    const left = x + mark.side * (outerEdge(point, mark.side) + size) - size;
+    rect('#674466', left + size, y - size * 1.4, Math.max(1, k * 3), size * 1.4);
+    if (size >= 6) {
+      rect('#201b35', left, y - size * 1.65, size * 2, size * 0.68);
+      if (size >= 11) {
+        ctx.fillStyle = '#ffd197';
+        ctx.font = `bold ${Math.max(5, Math.round(size * .19))}px monospace`;
+        ctx.textAlign = 'center';
+        ctx.fillText(mark.side > 0 ? 'СЪЕЗД ›' : '‹ СЪЕЗД', left + size, y - size * 1.25);
+      }
+    }
+  }
+}
+
+function drawTrafficCar(car, point) {
+  const branch = car.branch ?? 0;
+  const parent = car.arrival?.index === point.index ? car.arrival.branch : point.primary;
+  const slot = point.index === point.scene.index ? branch
+    : point.index > point.scene.index ? parent + branch * 2 : point.primary;
+  const road = point.roads[slot];
+  const opacity = road?.opacity ?? 0;
+  if (point.k <= .10 || opacity <= .04) return;
+  const x = road.x + car.x * point.k;
+  ctx.globalAlpha = opacity;
+  drawCar(x, point.y, point.k * CAR_WIDTH_SCALE, car.paint, { model: car.model, yaw: car.yaw, brake: car.braking });
+  ctx.globalAlpha = 1;
+}
+
+function drawSpeedTrails(scene, intensity) {
+  if (intensity <= 0) return;
+  for (const side of [-1, 1]) {
+    const step = (scene.z + (side + 1) * 2.75) / 11;
+    for (let i = 0; i < 5; i++) {
+      const source = Math.floor(step) - i;
+      const motion = (step % 1 + i) / 5;
+      const spread = random(source + side * 710);
+      const x = WIDTH / 2 + side * (85 + motion * (64 + 38 * spread));
+      const y = scene.horizon + motion * (72 + spread * 35);
+      const length = (7 + motion * 24) * intensity;
+      ctx.globalAlpha = intensity * Math.sin(Math.PI * motion) * .48;
+      polygon('#ffb8ae', [[x, y], [x + side * length, y + length * .53], [x + side * length, y + length * .53 + 1.3]]);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawContactSparks(sparks, x, y, scale) {
+  for (const { side, alongCar, age, seed } of sparks) {
+    const progress = age / SPARK_LIFE;
+    const contactX = x + side * (carModels.sport.width - .5) * scale;
+    const contactY = y - (5 + alongCar * 3) * scale;
+    const flash = Math.max(0, 1 - progress * 5);
+    if (flash > 0) {
+      const radius = (3 + flash * 4) * scale;
+      ctx.globalAlpha = flash;
+      polygon('#fff0a4', [[contactX - radius, contactY], [contactX, contactY - radius * .46],
+        [contactX + radius, contactY], [contactX, contactY + radius * .46]]);
+    }
+    for (let i = 0; i < 14; i++) {
+      const reach = 9 + random(seed + i * 17) * 30;
+      const sx = contactX + side * (1 + progress * reach);
+      const sy = contactY + progress * (random(seed + i * 31) * 21 - 9) + progress ** 2 * 10;
+      const length = (3 + reach * .30) * (1 - progress);
+      ctx.globalAlpha = (1 - progress) * .92;
+      polygon(i < 5 ? '#fff2bc' : '#ffa14e', [[sx, sy], [sx + side * length, sy + 2.8], [sx + side, sy + 1.4]]);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function raceScene(state) {
+  const z = state.z;
+  const motion = !reducedMotion?.matches;
+  const cameraSpeed = motion ? smooth((state.v * KM_PER_HOUR - 65) / 235) : 0;
+  const cameraOffset = (state === preview ? -44 : 0) + (motion ? state.cameraOffset : 0);
+  const course = state.course;
+  const index = Math.floor(z / SECTION_LENGTH);
+  const section = roadSection(course, z);
+  const chosen = section.choice ?? 0;
+  const position = sectionPosition(z);
+  const departure = section.choice === null ? 0 : smooth((position - EXIT_CHOICE) / EXIT_TRANSITION);
+  const abandoned = 1 - chosen;
+  const departureSide = section.side * (abandoned ? 1 : -1);
+  let bearing = (center(z + 2, course) - center(z - 2, course)) / 4;
+  if (chosen && position < EXIT_CHOICE + 65) {
+    const incomingBearing = (sectionCenter(section, position + 2, 0) - sectionCenter(section, position - 2, 0)) / 4;
+    bearing = mix(incomingBearing, bearing, smooth((position - EXIT_CHOICE) / 65));
+  }
+  return { z, course, index, chosen, departure, abandoned, departureSide,
+    next: [nextSection(index, section, 0), nextSection(index, section, 1)],
+    cameraSpeed, cameraOffset, x: state.x + cameraOffset, center: center(z, course), height: hill(z, course),
+    bearing,
+    zoom: 1 - cameraSpeed * .27, pedalZoom: motion ? 1 + state.cameraZoom : 1, horizon: 102 - cameraSpeed * 11 };
+}
+
+function render() {
+  const state = mode === 'intro' ? preview : race;
+  const scene = raceScene(state);
+  const { z, course, cameraSpeed, cameraOffset } = scene;
+  const light = clamp(z / DUSK_DISTANCE, 0, 1);
+  sky(z, scene.bearing + cameraOffset * .008, light);
+  rect('#302140', 0, 106, WIDTH, HEIGHT - 106);
+
+  // Keep the closest horizon so a crest hides road and objects behind it.
+  const first = Math.floor((z - 46 * scene.zoom) / 5) * 5;
+  let near = projection(first, scene);
+  let horizon = HEIGHT;
+  const visibility = [];
+  for (let sample = first + 5; sample <= z + 1280; sample += sample < z + 190 || sample % 10 !== 0 ? 5 : 10) {
+    const depth = sample - z;
+    const far = projection(sample, scene);
+    visibility.push({ depth, horizon });
+    if (far.y < horizon && near.y > far.y) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, WIDTH, Math.ceil(horizon));
+      ctx.clip();
+      drawRoad(near, far, light);
+      ctx.restore();
+    }
+    horizon = Math.min(horizon, far.y);
+    near = far;
+  }
+
+  const cars = state.traffic;
+  const objects = cars.filter((car) => car.z >= z && car.z < z + 940)
+    .map((car) => ({ ...car, type: 'car' }));
+  const firstSection = Math.max(0, Math.floor((z - 26) / SECTION_LENGTH));
+  const lastSection = Math.floor((z + 800) / SECTION_LENGTH);
+  const signs = [];
+  for (let index = firstSection; index <= lastSection; index++) {
+    const entry = index * SECTION_LENGTH;
+    const section = roadSection(course, entry);
+    const lyric = lyricSigns[index % lyricSigns.length];
+    signs.push({ ...lyric, z: entry + 490 }, { z: entry + 730, side: section.side, type: 'fork' });
+    if (section.seed % 3 === 0) objects.push({ z: entry + 1110, type: 'crane' }, { z: entry + 1360, type: 'crane' });
+  }
+  for (let i = Math.max(0, Math.floor(z / 88)); i * 88 < z + 780; i++) {
+    const palmZ = i * 88 + random(i + 356) * 38;
+    const side = i % 3 === 0 ? -1 : 1;
+    if (signs.some((sign) => sign.side === side && Math.abs(sign.z - palmZ) < 108)) continue;
+    objects.push({ z: palmZ, type: 'palm', seed: i });
+  }
+  for (const mark of signs) {
+    if (mark.z > z - 26 && mark.z < z + 800) objects.push(mark);
+  }
+  for (let postZ = Math.ceil((z - 24) / REFLECTOR_SPACING) * REFLECTOR_SPACING; postZ < z + 480; postZ += REFLECTOR_SPACING) {
+    objects.push({ z: postZ, type: 'reflectors' });
+  }
+  objects.sort((a, b) => b.z - a.z);
+  for (const mark of objects) {
+    if (mark.z < z - 24) continue;
+    const point = projection(mark.z, scene);
+    const cutoff = visibility.find((row) => row.depth >= mark.z - z)?.horizon ?? HEIGHT;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, WIDTH, Math.min(HEIGHT, Math.ceil(cutoff + 2)));
+    ctx.clip();
+    if (mark.type === 'car') {
+      drawTrafficCar(mark, point);
+    } else {
+      drawLandmark(mark, point);
+    }
+    ctx.restore();
+  }
+
+  const player = projection(z, scene);
+  const playerX = player.x + state.x * player.k;
+  if (mode !== 'intro') drawSpeedTrails(scene, smooth((cameraSpeed - .24) / .76));
+  if (state.v > 12 && (state.offroad || state.slip > .14)) {
+    const count = state.offroad ? 12 : Math.ceil(state.slip * 12);
+    for (let i = 0; i < count; i++) {
+      const trail = random(z * .13 + i * 17);
+      const x = playerX + (i % 2 ? 14 : -14) - state.lateral * trail * .24;
+      const color = state.offroad ? '#ad6c8c' : '#cdb7cb';
+      ctx.globalAlpha = (1 - trail) * .6;
+      rect(color, x + random(z + i) * 5 - 2, player.y + trail * 17, 2 + trail * 4, 1 + trail * 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (state.hit > .12 && Math.floor(state.hit * 22) % 2 === 0) ctx.globalAlpha = .55;
+  const playerScale = player.k * CAR_WIDTH_SCALE;
+  drawCar(playerX, player.y, playerScale, 'player', {
+    model: 'sport', brake: state.braking, boost: state.boosting, yaw: state.yaw, suspension: state.suspension,
+  });
+  ctx.globalAlpha = 1;
+  for (const car of cars.filter((car) => car.z >= z - 22 && car.z < z).sort((a, b) => b.z - a.z)) {
+    drawTrafficCar(car, projection(car.z, scene));
+  }
+  if (state.sparks.length) drawContactSparks(state.sparks, playerX, player.y, playerScale);
+}
+
+function updateHud() {
+  if (mode === 'intro') return;
+  updateHudPose();
+  const durability = `${race.hitsLeft}/${MAX_HITS}`;
+  if (hud.durability.textContent !== durability) {
+    hud.durability.textContent = durability;
+    hud.durability.parentElement.classList.toggle('danger', race.hitsLeft <= 1);
+    hud['health-lamps'].className = `health-lamps health-${race.hitsLeft}`;
+  }
+  hud.speed.textContent = String(Math.round(race.v * KM_PER_HOUR)).padStart(3, '0');
+  hud.velocity.style.width = `${Math.min(100, race.v / TURBO_LIMIT * 100)}%`;
+  hud.charge.style.width = `${race.boost * 100}%`;
+  hud.charge.parentElement.classList.toggle('ready', race.boost >= .3);
+  const position = sectionPosition(race.z);
+  const section = roadSection(race.course, race.z);
+  if (position >= 165 && position < 385) hud.route.textContent = 'СУЖЕНИЕ · 2 ПОЛОСЫ';
+  else if (position >= EXIT_START - 175 && position < EXIT_CHOICE) {
+    hud.route.textContent = section.side > 0 ? 'СЪЕЗД ›' : '‹ СЪЕЗД';
+  } else hud.route.textContent = '';
+  const message = race.countdown > 0 ? Math.ceil(race.countdown) : race.noticeFor > 0 ? race.notice : '';
+  if (hud.message.textContent !== String(message)) hud.message.textContent = message;
+  const score = pointsFormat.format(race.score);
+  if (hud.score.textContent !== score) hud.score.textContent = score;
+  const multiplier = `×${race.multiplier}`;
+  if (hud.multiplier.textContent !== multiplier) {
+    hud.multiplier.textContent = multiplier;
+    hud.multiplier.ariaLabel = `Множитель ${race.multiplier}`;
+  }
+  updateRewardHud(mode === 'running' ? race.rewards[0] : undefined);
+}
+
+function placeHudPanels() {
+  hud.hud.style.perspective = `${HUD_VIEW_DISTANCE * 100}cqw`;
+  const panels = [
+    ['hud-health', .122, .103], ['hud-nav', .50, .087], ['hud-speed', .878, .103],
+    ['hud-turbo', .122, .915], ['hud-score', .825, .915],
+  ];
+  for (const [id, x, y] of panels) {
+    const u = x - .5;
+    const v = (y - .5) * HEIGHT / WIDTH;
+    // Normal of the sphere at the panel centre. Panels face into the dome.
+    const normalZ = Math.sqrt(HUD_RADIUS ** 2 - u ** 2 - v ** 2);
+    const depth = HUD_RADIUS - normalZ;
+    const projection = 1 - depth / HUD_VIEW_DISTANCE;
+    const yaw = -Math.atan2(u, normalZ) * 180 / Math.PI;
+    const pitch = Math.atan2(v, Math.hypot(u, normalZ)) * 180 / Math.PI;
+    const style = byId(id).style;
+    style.left = `${50 + u * projection * 100}%`;
+    style.top = `${50 + (y - .5) * projection * 100}%`;
+    style.transform = `translate3d(-50%, -50%, ${depth * 100}cqw) rotateY(${yaw}deg) rotateX(${pitch}deg)`;
+  }
+}
+
+function updateHudPose() {
+  // Follow the road's screen-space motion with a small fraction of its travel.
+  const x = reducedMotion?.matches ? 0 : -clamp(race.cameraOffset * .020, -.22, .22);
+  const transform = x ? `translateX(${x.toFixed(3)}cqw)` : '';
+  if (hud['hud-dome'].style.transform !== transform) {
+    hud['hud-dome'].style.transform = transform;
+  }
+}
+
+function updateRewardHud(reward) {
+  if (displayedReward !== reward) {
+    displayedReward = reward;
+    rewardAnimation?.cancel();
+    hud.reward.hidden = !reward;
+    if (!reward) return;
+
+    hud.reward.className = `reward reward-${reward.kind}`;
+    hud['reward-title'].textContent = reward.phrase;
+    hud['reward-points'].textContent = `+${pointsFormat.format(reward.points)}`;
+    hud['reward-bonus'].hidden = reward.bonus === 0;
+    hud['reward-bonus'].textContent = reward.bonus ? `МНОЖИТЕЛЬ +${reward.bonus}` : '';
+    if (!reducedMotion?.matches) {
+      rewardAnimation = hud.reward.animate?.([
+        { opacity: reward.kind === 'close' ? .38 : .62 },
+        { opacity: 1 },
+      ], { duration: 150, easing: 'ease-out' });
+    }
+  }
+  if (reward) hud.reward.style.opacity = String(Math.min(1, reward.remaining / .22));
+}
+
+function initAudio() {
+  if (muted || !window.AudioContext) return;
+  if (!audio) {
+    const context = new AudioContext();
+    const motor = context.createOscillator();
+    const motorBody = context.createOscillator();
+    const bodyGain = context.createGain();
+    const gain = context.createGain();
+    const effects = context.createGain();
+    const filter = context.createBiquadFilter();
+    const wind = context.createBufferSource();
+    const windFilter = context.createBiquadFilter();
+    const windGain = context.createGain();
+    wind.buffer = context.createBuffer(1, context.sampleRate, context.sampleRate);
+    const noise = wind.buffer.getChannelData(0);
+    for (let i = 0; i < noise.length; i++) noise[i] = Math.random() * 2 - 1;
+    wind.loop = true;
+    windFilter.type = 'bandpass';
+    windFilter.Q.value = .65;
+    windGain.gain.value = 0;
+    wind.connect(windFilter).connect(windGain).connect(context.destination);
+    motor.type = 'sawtooth';
+    motorBody.type = 'triangle';
+    bodyGain.gain.value = .55;
+    gain.gain.value = 0;
+    effects.gain.value = 1;
+    effects.connect(context.destination);
+    filter.frequency.value = 180;
+    motor.connect(filter).connect(gain).connect(context.destination);
+    motorBody.connect(bodyGain).connect(filter);
+    motor.start();
+    motorBody.start();
+    wind.start();
+    audio = { context, motor, motorBody, gain, filter, windFilter, windGain, effects };
+  }
+  if (audio.context.state === 'suspended') audio.context.resume().catch(() => {});
+}
+
+function playOvertakeSound(kind) {
+  if (!audio || muted || audio.context.state !== 'running') return;
+  const { context, effects } = audio;
+  const notes = kind === 'close' ? [494, 659, 784] : kind === 'near' ? [440, 587] : [392];
+  for (const [index, frequency] of notes.entries()) {
+    const time = context.currentTime + index * .042;
+    const tone = context.createOscillator();
+    const envelope = context.createGain();
+    tone.type = 'triangle';
+    tone.frequency.value = frequency;
+    envelope.gain.setValueAtTime(.001, time);
+    envelope.gain.linearRampToValueAtTime(.044, time + .014);
+    envelope.gain.exponentialRampToValueAtTime(.001, time + .115);
+    tone.connect(envelope).connect(effects);
+    tone.start(time);
+    tone.stop(time + .12);
+  }
+}
+
+function updateAudio() {
+  if (!audio) return;
+  const { context, motor, motorBody, gain, filter, windFilter, windGain, effects } = audio;
+  const now = context.currentTime;
+  const active = mode === 'running' && !muted;
+  const speed = race?.v ?? 0;
+  const gear = speed < 16 ? 1 : speed < 30 ? 2 : speed < 47 ? 3 : speed < 66 ? 4 : 5;
+  const speedRatio = speed / CRUISE_LIMIT;
+  const rpm = 38 + speed * 7 / gear;
+  const load = pressed('gas') ? 1 : .55;
+  motor.frequency.setTargetAtTime(rpm, now, .09);
+  motorBody.frequency.setTargetAtTime(rpm * .50, now, .09);
+  filter.frequency.setTargetAtTime(race?.boosting ? 860 : 145 + speed * 4.2 * load, now, .08);
+  gain.gain.setTargetAtTime(active ? .038 + load * (.023 + speedRatio * .025) : 0, now, .04);
+  windFilter.frequency.setTargetAtTime(420 + speed * 15, now, .1);
+  windGain.gain.setTargetAtTime(active ? .067 * speedRatio ** 2 : 0, now, .075);
+  effects.gain.setTargetAtTime(active ? 1 : 0, now, .025);
+}
+
+const keymap = { ArrowUp: 'gas', ArrowLeft: 'left', ArrowRight: 'right',
+  KeyW: 'gas', KeyA: 'left', KeyD: 'right', Space: 'boost' };
+function clearControls() {
+  keys.clear();
+  heldCodes.clear();
+  pointerKeys.clear();
+  for (const button of document.querySelectorAll('.touch .held')) button.classList.remove('held');
+}
+
+window.addEventListener('keydown', (event) => {
+  if (event.code === 'Escape') {
+    if (!event.repeat) togglePause();
+    return;
+  }
+  const key = keymap[event.code];
+  if (!key || mode !== 'running' || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.code === 'Space' && event.target instanceof HTMLButtonElement && event.target.closest('.actions')) return;
+  event.preventDefault();
+  heldCodes.add(event.code);
+  keys.add(key);
+});
+window.addEventListener('keyup', (event) => {
+  const key = keymap[event.code];
+  if (!key || !heldCodes.delete(event.code)) return;
+  if (![...heldCodes].some((code) => keymap[code] === key)) keys.delete(key);
+});
+window.addEventListener('blur', () => {
+  clearControls();
+  if (mode === 'running') setMode('paused');
+});
+
+for (const button of document.querySelectorAll('[data-key]')) {
+  button.addEventListener('pointerdown', (event) => {
+    if (mode !== 'running' || event.button !== 0) return;
+    event.preventDefault();
+    button.setPointerCapture(event.pointerId);
+    pointerKeys.set(event.pointerId, button.dataset.key);
+    button.classList.add('held');
+  });
+  const release = (event) => {
+    pointerKeys.delete(event.pointerId);
+    button.classList.toggle('held', [...pointerKeys.values()].includes(button.dataset.key));
+  };
+  button.addEventListener('pointerup', release);
+  button.addEventListener('pointercancel', release);
+  button.addEventListener('lostpointercapture', release);
+}
+
+playButton.addEventListener('click', () => {
+  initAudio();
+  if (mode === 'paused') togglePause();
+  else start();
+});
+pauseButton.addEventListener('click', togglePause);
+soundButton.addEventListener('click', () => {
+  muted = !muted;
+  soundButton.setAttribute('aria-pressed', String(!muted));
+  if (mode === 'running') initAudio();
+});
+
+const lyricSigns = [
+  { side: 1, lines: ['НОЧЬ', 'НЕ ОТПУСКАЕТ'], ink: '#f297b9' },
+  { side: -1, lines: ['ДАЖЕ ТЬМА', 'УСТАЁТ'], ink: '#f6a4bd' },
+  { side: 1, lines: ['МЫ ЕЩЁ', 'В ПУТИ'], ink: '#ffc8ab' },
+  { side: -1, lines: ['УТРО', 'НАЙДЁТ НАС'], ink: '#ffdda8' },
+].map((sign) => ({ ...sign, type: 'lyric' }));
+const preview = newRace();
+preview.z = 360;
+preview.v = 47;
+preview.traffic = [];
+preview.x = previewLaneCenter(preview.z);
+placeHudPanels();
+
+function previewLaneCenter(z) {
+  const position = sectionPosition(z);
+  const road = {
+    width: roadHalf(position, 0),
+    narrowing: laneLayout(position, 0),
+    dropSide: roadSection(preview.course, z).side,
+  };
+  return (laneDivider(road, false) + laneDivider(road, true)) / 2;
+}
+
+function updatePreview(dt) {
+  if (reducedMotion?.matches) return;
+  preview.elapsed += dt;
+  preview.z += preview.v * TRACK_UNITS_PER_METRE * dt;
+  preview.x = previewLaneCenter(preview.z);
+  preview.yaw = Math.atan2(previewLaneCenter(preview.z + 2) - previewLaneCenter(preview.z - 2), 4);
+  preview.suspension.heave = .16 * Math.sin(preview.z * .14);
+  chooseRoad(preview);
+}
+
+function frame(timestamp) {
+  const dt = lastFrame === undefined ? 0 : clamp((timestamp - lastFrame) / 1000, 0, .1);
+  lastFrame = timestamp;
+  if (mode === 'intro') updatePreview(dt);
+  else if (mode === 'running') {
+    accumulated += dt;
+    while (accumulated >= STEP && mode === 'running') {
+      accumulated -= STEP;
+      update(STEP);
+    }
+  }
+  render();
+  updateHud();
+  updateAudio();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
