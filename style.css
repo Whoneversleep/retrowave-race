@@ -47,15 +47,15 @@ canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; 
 .velocity i { display: block; height: 100%; width: 0; background: #ffb58c; box-shadow: 0 0 6px #ffad83; }
 .hud-nav { display: grid; align-content: center; justify-items: center; gap: clamp(3px, .5cqw, 6px); width: min(39cqw, 275px); }
 .route { display: grid; place-items: center; min-height: 2.15em; line-height: 1.05; text-align: center; color: #fff1da; }
+.route-detail { color: #ffd397; text-align: center; font-size: max(.6rem, .84em); }
+.message.damage { color: #ff9cae; }
 .message { position: absolute; top: 23%; inset-inline: 8%; text-align: center; color: #ffe0a5; font-size: clamp(.8rem, 2.7cqw, 1.5rem); }
-.turbo { width: min(18.5cqw, 146px); }
-.charge { height: clamp(3px, .6cqw, 6px); margin-top: 3px; border-radius: 8px; overflow: hidden; background: #3d294b; }
-.charge i { display: block; height: 100%; background: #ff8ea8; }
-.charge.ready i { background: #ffd28d; }
 .scoreboard { width: min(29cqw, 214px); text-align: right; }
 .scoreboard div { display: flex; align-items: baseline; justify-content: flex-end; gap: .35em; white-space: nowrap; }
 .scoreboard b { color: #fff2d7; font-size: clamp(.9rem, 3.2cqw, 1.85rem); font-variant-numeric: tabular-nums; line-height: 1; }
 .scoreboard strong { color: #ffcf9e; }
+.challenge-hud { display: grid; grid-template-columns: 1fr auto; gap: 2px 6px; width: max-content; color: #ffcf9e; font-size: clamp(.55rem, 1.35cqw, .85rem); }
+.challenge-hud progress { grid-column: 1 / -1; width: 100%; height: clamp(4px, .7cqw, 7px); accent-color: #ffcf9e; }
 .reward { position: absolute; top: 24%; left: 50%; width: max-content; max-width: 74%; display: grid; justify-items: center; gap: .18em; transform: translateX(-50%); text-align: center; color: #fff1df; text-shadow: 0 2px #291331, 1px 1px #291331, -1px -1px #291331; }
 .hud:has(.reward:not([hidden])) .message { top: 45%; }
 .reward b { font-size: clamp(1.05rem, 3.5cqw, 1.7rem); line-height: 1; }
@@ -72,6 +72,38 @@ h1 { margin: 0; font-size: clamp(1.8rem, 10cqw, 6rem); font-weight: 950; line-he
 #description { margin: 3cqw 0; color: #f7cfdf; font-size: clamp(.8rem, 2.3cqw, 1.25rem); }
 .primary { border: 0; background: #ffc283; color: #2f142a; padding: .65em 1.1em; font-weight: 900; font-size: clamp(.8rem, 2.2cqw, 1.15rem); box-shadow: 3px 3px #a24b77; }
 .primary:hover { background: #ffe0ae; }
+.overlay-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.secondary { min-height: 44px; padding: .55em .8em; border: 1px solid #c29ab0; background: #261a32; font-size: clamp(.75rem, 2.2cqw, 1rem); }
+.secondary:hover { background: #422a4a; }
+.summary-screen .intro { max-width: 84%; }
+.summary-screen .overlay { background: linear-gradient(90deg, #140b24f5, #261135e6 52%, #20122f45); }
+.summary-screen h1 { font-size: clamp(1.15rem, 6.6cqw, 3.9rem); line-height: .95; }
+.summary-screen #eyebrow { margin-bottom: 1.5cqw; }
+.summary-screen #description, .result-progress { margin: 1.5cqw 0; font-size: clamp(.75rem, 2.5cqw, 1.1rem); }
+.result-progress { color: #ffcf9e; }
+.result-mastery { margin: 1.2cqw 0; color: #f7cfdf; font-size: clamp(.68rem, 2.1cqw, 1rem); }
+.result-mastery span { display: inline-block; margin-inline-end: .8em; }
+.result-stats { display: flex; flex-wrap: wrap; gap: .35em 1em; margin: 2cqw 0 0; font-size: clamp(.72rem, 2.4cqw, 1rem); }
+.result-stats dt { color: #e5bdd0; }
+.result-stats dd { margin: 0; color: #fff2d7; font-size: 1.3em; font-weight: 800; font-variant-numeric: tabular-nums; }
+.summary-screen .primary { min-height: 44px; }
+.playtest-report { display: none; padding-inline: 8px; color: #f7cfdf; }
+.playtest-report:target { display: grid; justify-items: start; gap: 8px; }
+.playtest-report pre { white-space: pre-wrap; }
+.playtest-report textarea { width: 100%; padding: 8px; border: 1px solid #87546f; background: #21162d; color: #fff1df; font: inherit; }
+.mode-picker { width: min(560px, calc(100% - 24px)); max-height: 90svh; padding: clamp(12px, 4vw, 24px); background: #21162d; color: #fff1df; border: 1px solid #87546f; }
+.mode-picker::backdrop { background: #100b1bc9; }
+.mode-picker button, .touch button { -webkit-tap-highlight-color: transparent; }
+.mode-picker header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mode-picker h2, .mode-picker h3 { margin: 0; }
+.mode-picker h3 { margin: 1.2em 0 .45em; }
+.mode-list { display: grid; gap: 6px; }
+.mode-option { width: 100%; min-height: 48px; padding: 8px 10px; border: 1px solid #63445e; background: #2e1d39; text-align: left; }
+.mode-option:hover, .mode-option:focus-visible { background: #49304e; }
+.mode-option small { display: block; margin-top: 3px; color: #f1c9db; }
+.paint-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.paint-options [aria-pressed="true"] { border-color: #ffcf9e; background: #49304e; }
+.mode-profile p { margin: .5em 0 0; color: #f1c9db; font-size: .85rem; }
 .menu-screen .overlay {
   background: linear-gradient(90deg, #170e23ed 0%, #21142cb2 36%, #1d122a2b 66%, #1a12281f 100%),
     radial-gradient(ellipse at 72% 58%, transparent 36%, #1b102c7d 100%);
@@ -83,8 +115,8 @@ h1 { margin: 0; font-size: clamp(1.8rem, 10cqw, 6rem); font-weight: 950; line-he
   letter-spacing: .025em;
   text-shadow: .022em .032em #a25875bd, 0 .012em .06em #201027;
 }
+.menu-screen .overlay-actions { margin-top: 4.8cqw; }
 .menu-screen .primary {
-  margin-top: 4.8cqw;
   min-width: 7.7em;
   min-height: 44px;
   padding: .75em 1.15em;
@@ -104,8 +136,8 @@ kbd { display: inline-block; background: #24192e; border-radius: 3px; color: #f8
 @media (pointer: coarse) {
   .cabinet { width: min(100%, 920px, calc((100svh - 115px) * 1.4286)); }
   .keys { display: none; }
-  .touch { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 9px 0; }
-  .touch button { touch-action: none; user-select: none; min-height: 44px; padding: 5px 2px; }
+  .touch { display: grid; grid-template-columns: 1fr 1fr 1.15fr; gap: 6px; padding: 9px 0; }
+  .touch button { touch-action: none; user-select: none; min-height: 48px; padding: 5px 2px; }
   .touch button.held { background: #ffc283; color: #2f142a; }
 }
 @media (max-width: 470px) { .cabinet { padding-inline: 6px; } .brand { letter-spacing: .08em; } }

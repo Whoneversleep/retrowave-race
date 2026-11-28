@@ -27,6 +27,7 @@
           </div>
           <div class="hud-panel hud-nav" id="hud-nav">
             <div class="route" id="route"></div>
+            <small class="route-detail" id="route-detail" hidden></small>
           </div>
           <div class="hud-panel readout speed" id="hud-speed">
             <span>КМ/Ч</span><b id="speed">000</b>
@@ -38,9 +39,12 @@
             <b id="reward-points"></b>
             <span id="reward-bonus" hidden></span>
           </div>
-          <div class="hud-panel turbo" id="hud-turbo"><span>ТУРБО</span><div class="charge"><i id="charge"></i></div></div>
           <div class="hud-panel scoreboard" id="hud-score">
             <span>СЧЁТ</span><div><b id="score">0</b><strong id="multiplier" aria-label="Множитель 1">×1</strong></div>
+          </div>
+          <div class="hud-panel challenge-hud" id="hud-challenge" hidden>
+            <label for="challenge-progress" id="challenge-label">ДО РАЗВИЛКИ</label><span id="challenge-percent">0%</span>
+            <progress id="challenge-progress" max="100" value="0"></progress>
           </div>
         </div>
       </div>
@@ -49,22 +53,50 @@
           <p id="eyebrow" hidden></p>
           <h1 id="title">Последний<br>свет</h1>
           <p id="description" hidden></p>
-          <button class="primary" id="play" type="button">В путь</button>
+          <dl class="result-stats" id="result-stats" hidden>
+            <div><dt>Счёт</dt><dd id="result-score"></dd></div>
+            <div><dt>Обгоны</dt><dd id="result-passes"></dd></div>
+            <div><dt>Рекорд</dt><dd id="result-best"></dd></div>
+          </dl>
+          <p id="result-mastery" class="result-mastery" hidden></p>
+          <p id="result-progress" class="result-progress" hidden></p>
+          <div class="overlay-actions">
+            <button class="primary" id="play" type="button">В путь</button>
+            <button class="secondary" id="challenge" type="button">Режимы</button>
+            <button class="secondary" id="menu" type="button" hidden>В меню</button>
+          </div>
         </div>
       </div>
     </section>
     <footer class="keys" aria-label="Управление">
       <span><kbd>←</kbd> <kbd>→</kbd> Руль</span>
       <span><kbd>↑</kbd> Газ · отпусти для торможения</span>
-      <span><kbd>Пробел</kbd> Турбо</span>
       <span><kbd>Esc</kbd> Пауза</span>
     </footer>
     <div class="touch" aria-label="Сенсорное управление">
       <button type="button" data-key="left" aria-label="Влево">◀</button>
       <button type="button" data-key="right" aria-label="Вправо">▶</button>
-      <button type="button" data-key="boost">Турбо</button>
       <button type="button" data-key="gas" aria-label="Газ. Отпусти для торможения">Газ</button>
     </div>
+    <aside class="playtest-report" id="playtest-report" hidden aria-label="Отчёт плейтеста">
+      <pre id="playtest-stats"></pre>
+      <label for="playtest-notes">Заметки ведущего</label>
+      <textarea id="playtest-notes" rows="3"></textarea>
+      <button class="secondary" id="playtest-download" type="button">Скачать отчёт</button>
+    </aside>
   </main>
+  <dialog class="mode-picker" id="mode-picker" aria-labelledby="mode-title">
+    <header><h2 id="mode-title">Режимы</h2><form method="dialog"><button class="secondary" type="submit">Закрыть</button></form></header>
+    <div id="mode-list"></div>
+    <section class="mode-profile" aria-labelledby="paint-title">
+      <h3 id="paint-title">Окраска</h3>
+      <div class="paint-options" id="paint-options"></div>
+      <p id="paint-hint"></p>
+    </section>
+    <section aria-labelledby="archive-title" id="daily-archive" hidden>
+      <h3 id="archive-title">Прошлые заезды дня</h3>
+      <div id="daily-history"></div>
+    </section>
+  </dialog>
 </body>
 </html>
