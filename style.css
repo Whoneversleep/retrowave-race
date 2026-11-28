@@ -75,8 +75,8 @@ h1 { margin: 0; font-size: clamp(1.8rem, 10cqw, 6rem); font-weight: 950; line-he
 .overlay-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .secondary { min-height: 44px; padding: .55em .8em; border: 1px solid #c29ab0; background: #261a32; font-size: clamp(.75rem, 2.2cqw, 1rem); }
 .secondary:hover { background: #422a4a; }
-.summary-screen .intro { max-width: 84%; }
-.summary-screen .overlay { background: linear-gradient(90deg, #140b24f5, #261135e6 52%, #20122f45); }
+.summary-screen .intro { max-width: 84%; padding-block: 8px; }
+.summary-screen .overlay { overflow-y: auto; align-items: safe center; background: linear-gradient(90deg, #140b24f5, #261135e6 52%, #20122f45); }
 .summary-screen h1 { font-size: clamp(1.15rem, 6.6cqw, 3.9rem); line-height: .95; }
 .summary-screen #eyebrow { margin-bottom: 1.5cqw; }
 .summary-screen #description, .result-progress { margin: 1.5cqw 0; font-size: clamp(.75rem, 2.5cqw, 1.1rem); }
@@ -87,6 +87,12 @@ h1 { margin: 0; font-size: clamp(1.8rem, 10cqw, 6rem); font-weight: 950; line-he
 .result-stats dt { color: #e5bdd0; }
 .result-stats dd { margin: 0; color: #fff2d7; font-size: 1.3em; font-weight: 800; font-variant-numeric: tabular-nums; }
 .summary-screen .primary { min-height: 44px; }
+.summary-choice .overlay-actions > :is(#play, #menu) {
+  min-width: 7.3em; min-height: 44px; padding: .55em .8em; border: 1px solid #c29ab0;
+  background: #33213d; color: #fff1df; box-shadow: none; font-size: clamp(.8rem, 2.2cqw, 1rem); font-weight: 700;
+}
+.summary-choice .overlay-actions > :is(#play, #menu):hover { background: #49304e; }
+.goal-save { margin-top: 6px; color: #f7cfdf; text-align: left; }
 .playtest-report { display: none; padding-inline: 8px; color: #f7cfdf; }
 .playtest-report:target { display: grid; justify-items: start; gap: 8px; }
 .playtest-report pre { white-space: pre-wrap; }
@@ -98,17 +104,37 @@ h1 { margin: 0; font-size: clamp(1.8rem, 10cqw, 6rem); font-weight: 950; line-he
 .mode-picker h2, .mode-picker h3 { margin: 0; }
 .mode-picker h3 { margin: 1.2em 0 .45em; }
 .mode-list { display: grid; gap: 6px; }
+.mode-details { margin-block: 10px; border: 1px solid #63445e; background: #291b33; }
+.mode-details summary { padding: 10px; min-height: 44px; cursor: pointer; }
+.mode-details > :not(summary) { margin: 0 8px 8px; }
+#mastery-count { margin-inline-start: .4em; color: #ffd397; }
+.mastery-list { padding: 0; list-style: none; }
+.mastery-list li { display: flex; justify-content: space-between; align-items: baseline; gap: .8em; padding: 6px 2px; }
+.mastery-list li + li { border-top: 1px solid #63445e; }
+.mastery-list small { color: #f1c9db; text-align: right; }
+.mastery-list [data-done="true"] small { color: #ffd397; }
 .mode-option { width: 100%; min-height: 48px; padding: 8px 10px; border: 1px solid #63445e; background: #2e1d39; text-align: left; }
 .mode-option:hover, .mode-option:focus-visible { background: #49304e; }
 .mode-option small { display: block; margin-top: 3px; color: #f1c9db; }
-.paint-options { display: flex; flex-wrap: wrap; gap: 6px; }
-.paint-options [aria-pressed="true"] { border-color: #ffcf9e; background: #49304e; }
+.garage-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.garage-options [aria-pressed="true"] { border-color: #ffcf9e; background: #49304e; }
+.garage-options button:disabled { opacity: .65; }
+.garage-picker { max-width: 460px; }
+#paint-options button::before {
+  content: ""; display: inline-block; width: .75em; height: .75em; margin-inline-end: .45em;
+  background: var(--paint-swatch); border: 1px solid #fff1df80;
+}
+.garage-preview {
+  width: 100%; height: auto; margin-top: 10px; border: 1px solid #63445e;
+  background: linear-gradient(transparent 72%, #8e4c6866 73%, transparent 74%),
+    radial-gradient(ellipse at 55% 44%, #56304f, #1b1328 74%);
+}
 .mode-profile p { margin: .5em 0 0; color: #f1c9db; font-size: .85rem; }
 .menu-screen .overlay {
   background: linear-gradient(90deg, #170e23ed 0%, #21142cb2 36%, #1d122a2b 66%, #1a12281f 100%),
     radial-gradient(ellipse at 72% 58%, transparent 36%, #1b102c7d 100%);
 }
-.menu-screen .intro { margin-left: 8%; max-width: 74%; transform: translateY(-2.5cqw); }
+.menu-screen .intro { margin-left: 8%; max-width: 82%; transform: translateY(-2.5cqw); }
 .menu-screen h1 {
   color: #fff0dd;
   font: 400 clamp(1.64rem, 10.3cqw, 6.25rem)/1.02 "Last Light Pixel", ui-monospace, monospace;

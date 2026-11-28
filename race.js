@@ -12,14 +12,24 @@ const pauseButton = byId('pause');
 const soundButton = byId('sound');
 const playButton = byId('play');
 const challengeButton = byId('challenge');
+const garageButton = byId('garage');
 const menuButton = byId('menu');
+const resumeButton = byId('resume');
+const saveGoalButton = byId('goal-save');
 const progressDetail = byId('result-progress');
 const resultStats = byId('result-stats');
 const masteryDetail = byId('result-mastery');
 const modePicker = byId('mode-picker');
+const garagePicker = byId('garage-picker');
+const garagePreview = byId('garage-preview');
 const playtest = new URLSearchParams(location.search).get('playtest');
-const testResults = ['classic', 'progress'].includes(playtest)
-  ? { finished: 0, repeats: 0, attempts: [] }
+const PLAYTEST_LABELS = {
+  classic: 'исходный', progress: 'с прогрессом',
+  'exit-repeat': 'фокус на «Повторить»', 'exit-heading': 'фокус на заголовке',
+};
+const exitPlaytest = playtest === 'exit-repeat' || playtest === 'exit-heading';
+const testResults = Object.hasOwn(PLAYTEST_LABELS, playtest)
+  ? { finished: 0, repeats: 0, returns: 0, attempts: [] }
   : null;
 const PROGRESS_KEY = 'last-light-progress-v1';
 const PROFILE_KEY = 'last-light-profile-v1';
@@ -45,6 +55,8 @@ const LANE_DASH = 10;
 const LANE_REPEAT = 27;
 const REFLECTOR_SPACING = 21.5;
 const SECTION_LENGTH = 1600;
+const NARROW_ENTRY = 225;
+const NARROW_END = 600;
 const EXIT_START = 730;
 const EXIT_CHOICE = 1230;
 const EXIT_TRANSITION = 310;
@@ -52,14 +64,25 @@ const TWO_LANES = HALF_ROAD * 2 / 3;
 const DUSK_DISTANCE = 4900;
 const STEP = 1 / 120;
 const MAX_HITS = 3;
+const DAY_MS = 86400000;
+const MASTERY = {
+  overtake: 'Сделать чистый обгон',
+  narrow: 'Пройти сужение без удара',
+  highway: 'Выбрать шоссе на развилке',
+  exit: 'Свернуть на боковую дорогу',
+};
 const EVENTS = {
   challenge: { title: 'До развилки', goal: 'Доберись до первой развилки с прочностью 3/3.', finish: EXIT_CHOICE, intact: true },
   passes: { title: 'Пять обгонов', goal: 'Сделай пять чистых обгонов до первой развилки.', finish: EXIT_CHOICE, passes: 5 },
   highway: { title: 'По шоссе', goal: 'На первой развилке останься на основном шоссе.', finish: EXIT_CHOICE, branch: 0 },
   exit: { title: 'На съезд', goal: 'На первой развилке выбери боковую дорогу.', finish: EXIT_CHOICE, branch: 1 },
-  narrow: { title: 'Сужение', goal: 'Пройди участок с двумя полосами.', from: 145, finish: 565 },
-  gap: { title: 'Окно для обгона', goal: 'Дождись, пока машина закончит перестроение, и обгони её без касания.', from: 375, finish: 720, passes: 1, merge: true },
+  firstPass: { title: 'Чистый обгон', goal: 'Обгони одну машину без касания.', from: 25, finish: NARROW_ENTRY - 5, passes: 1, trafficGap: 44, trafficSpeed: 16 },
+  narrow: { title: 'Сужение', goal: 'Пройди сужение без удара.', from: 145, finish: NARROW_END, cleanNarrow: true },
+  gap: { title: 'Окно для обгона', goal: 'Дождись, пока машина закончит перестроение, и обгони её без касания.', from: 375, finish: 720, passes: 1, merge: true, trafficGap: 73 },
 };
+const PERSONAL_GOALS = { overtake: EVENTS.firstPass, narrow: EVENTS.narrow };
+const PAINT_NAMES = { player: 'Закат', midnight: 'Полночь', dawn: 'Рассвет' };
+const dateKey = (date) => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date));
 const HUD_RADIUS = 1.55;
 const HUD_VIEW_DISTANCE = 1.18;
 const OVERTAKES = [
@@ -94,7 +117,7 @@ let audio;
 let displayedReward;
 let rewardAnimation;
 let progress = (testResults ? null : loadProgress()) ?? { bestScore: 0, bestDistance: 0, bestStreak: 0, previous: null };
-let profile = testResults ? { paint: 'player', unlocked: false, completed: [], daily: {} } : loadProfile();
+let profile = loadProfile(testResults ? null : readSave(PROFILE_KEY));
 
 function readSave(key) {
   try {
@@ -112,13 +135,78 @@ function writeSave(key, value) {
   }
 }
 
-function loadProfile() {
-  const saved = readSave(PROFILE_KEY);
+function loadProfile(saved) {
   const unlocked = saved?.unlocked === true;
   const daily = Object.fromEntries(Object.entries(saved?.daily ?? {}).filter(([date, record]) =>
-    /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isSafeInteger(record?.score) && record.score >= 0));
+    dateKey(date)
+    && Number.isSafeInteger(record?.score) && record.score >= 0));
+  const routePasses = Object.fromEntries(Object.entries(saved?.routePasses ?? {}).filter(([date, passes]) =>
+    dateKey(date) && Number.isSafeInteger(passes) && passes >= 0));
   const completed = Array.isArray(saved?.completed) ? saved.completed.filter(key => Object.hasOwn(EVENTS, key)) : [];
-  return { unlocked, paint: unlocked && saved.paint === 'dawn' ? 'dawn' : 'player', completed, daily };
+  const mastery = new Set(Array.isArray(saved?.mastery) ? saved.mastery.filter(key => Object.hasOwn(MASTERY, key)) : []);
+  if (progress.previous?.passes > 0 || progress.bestStreak > 0 || completed.includes('passes') || completed.includes('gap')) {
+    mastery.add('overtake');
+  }
+  for (const branch of ['highway', 'exit']) {
+    if (completed.includes(branch)) mastery.add(branch);
+  }
+  const goal = Object.hasOwn(PERSONAL_GOALS, saved?.goal) && !mastery.has(saved.goal) ? saved.goal : null;
+  const lastMode = Object.hasOwn(EVENTS, saved?.lastMode) || dateKey(saved?.lastMode) ? saved.lastMode : null;
+  const savedPaint = saved?.paint;
+  const paint = Object.hasOwn(PAINT_NAMES, savedPaint) && (savedPaint !== 'dawn' || unlocked) ? savedPaint : 'player';
+  return { unlocked, paint, spoiler: saved?.spoiler === true,
+    completed, mastery: [...mastery], daily, routePasses, goal, lastMode };
+}
+
+function markMastery(key) {
+  if (testResults || profile.mastery.includes(key)) return;
+  profile.mastery.push(key);
+  if (profile.goal === key) profile.goal = null;
+  writeSave(PROFILE_KEY, profile);
+}
+
+function nextPersonalGoal() {
+  return profile.goal ?? Object.keys(PERSONAL_GOALS).find(key => !profile.mastery.includes(key));
+}
+
+function updateGoalAction() {
+  const key = nextPersonalGoal();
+  saveGoalButton.hidden = Boolean(testResults) || !key;
+  if (saveGoalButton.hidden) return;
+  const saved = profile.goal === key;
+  saveGoalButton.textContent = saved ? 'Цель сохранена · Убрать' : `Сохранить цель: ${PERSONAL_GOALS[key].title.toLowerCase()}`;
+  saveGoalButton.setAttribute('aria-pressed', String(saved));
+}
+
+function returnEvent() {
+  if (profile.goal) return PERSONAL_GOALS[profile.goal];
+  if (dateKey(profile.lastMode)) {
+    const date = profile.lastMode;
+    return { ...dailyEvent(date), title: date === dailyEvent().date ? 'Заезд дня' : date };
+  }
+  return EVENTS[profile.lastMode];
+}
+
+function updateReturnAction() {
+  const event = testResults ? null : returnEvent();
+  resumeButton.hidden = !event;
+  if (!event) return;
+  resumeButton.textContent = profile.goal ? `Моя цель · ${event.title}` : `Снова: ${event.title}`;
+}
+
+function renderMastery() {
+  const list = byId('mastery-list');
+  list.replaceChildren();
+  for (const [key, name] of Object.entries(MASTERY)) {
+    const item = document.createElement('li');
+    const status = document.createElement('small');
+    const done = profile.mastery.includes(key);
+    item.dataset.done = String(done);
+    status.textContent = done ? 'Готово' : 'Впереди';
+    item.append(name, status);
+    list.append(item);
+  }
+  byId('mastery-count').textContent = `${profile.mastery.length}/${Object.keys(MASTERY).length}`;
 }
 
 function loadProgress() {
@@ -154,19 +242,30 @@ function saveProgress(result) {
 
 function updatePlaytestReport() {
   byId('playtest-stats').textContent = [
-    `Экран: ${playtest === 'classic' ? 'исходный' : 'с прогрессом'}`,
+    `Экран: ${PLAYTEST_LABELS[playtest]}`,
     `Завершено заездов: ${testResults.finished}`,
     `Нажатий «Повторить»: ${testResults.repeats}`,
+    ...(exitPlaytest ? [`Возвратов в меню с экрана итогов: ${testResults.returns}`] : []),
     ...[0, 1].map((index) => {
       const attempt = testResults.attempts[index];
       const label = `Заезд ${index + 1}`;
       if (!attempt) return `${label}: не завершён`;
       const duration = secondsFormat.format(attempt.duration);
-      const decision = attempt.repeatDelay === undefined ? 'повтора пока нет'
-        : `повтор через ${secondsFormat.format(attempt.repeatDelay)} с`;
+      const decision = attempt.action ? `${attempt.action === 'repeats' ? 'повтор' : 'в меню'} через ${secondsFormat.format(attempt.delay)} с`
+        : exitPlaytest ? 'действие пока не выбрано' : 'повтора пока нет';
       return `${label}: ${duration} с · ${decision}`;
     }),
   ].join('\n');
+}
+
+function recordPlaytestDecision(action, clickedAt = performance.now()) {
+  testResults[action]++;
+  const attempt = testResults.attempts[testResults.finished - 1];
+  if (attempt) {
+    attempt.action = action;
+    attempt.delay = (clickedAt - attempt.finishedAt) / 1000;
+  }
+  updatePlaytestReport();
 }
 
 function downloadPlaytestReport() {
@@ -184,7 +283,7 @@ function downloadPlaytestReport() {
 function dailyEvent(date = new Date().toISOString().slice(0, 10)) {
   return {
     title: 'Заезд дня', goal: 'Доедь до второй развилки. Результат дня — очки на финише.',
-    finish: SECTION_LENGTH + EXIT_CHOICE, date, seed: Date.parse(date) / 86400000,
+    finish: SECTION_LENGTH + EXIT_CHOICE, date, seed: Date.parse(date) / DAY_MS,
   };
 }
 
@@ -203,25 +302,45 @@ function offerMode(list, event, detail = event.goal) {
   list.append(button);
 }
 
-function updatePaintPicker() {
-  const options = byId('paint-options');
+function showGarageOptions(id, field, choices) {
+  const options = byId(id);
   options.replaceChildren();
-  for (const [paint, name] of [['player', 'Закат'], ['dawn', 'Рассвет']]) {
+  for (const [value, name] of choices) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'secondary';
     button.textContent = name;
-    button.disabled = paint === 'dawn' && !profile.unlocked;
-    button.setAttribute('aria-pressed', String(profile.paint === paint));
+    if (field === 'paint') {
+      button.style.setProperty('--paint-swatch', paints[value][1]);
+      button.disabled = value === 'dawn' && !profile.unlocked;
+    }
+    button.setAttribute('aria-pressed', String(profile[field] === value));
     button.addEventListener('click', () => {
-      profile.paint = paint;
+      if (profile[field] === value) return;
+      profile[field] = value;
       writeSave(PROFILE_KEY, profile);
       for (const option of options.children) option.setAttribute('aria-pressed', String(option === button));
+      renderGarageCar();
     });
     options.append(button);
   }
-  byId('paint-hint').textContent = profile.unlocked ? 'Окраска меняет внешний вид машины.'
-    : 'Пройди испытание «До развилки» с прочностью 3/3, чтобы открыть «Рассвет».';
+}
+
+function renderGarageCar() {
+  const context = garagePreview.getContext('2d');
+  context.clearRect(0, 0, garagePreview.width, garagePreview.height);
+  polygon('#171021', [[70, 90], [208, 88], [228, 101], [91, 102]], context);
+  drawCar(144, 90, 4.2, profile.paint, { model: 'sport', yaw: .54, spoiler: profile.spoiler, context });
+}
+
+function showGarage() {
+  showGarageOptions('paint-options', 'paint', Object.entries(PAINT_NAMES));
+  showGarageOptions('bodywork-options', 'spoiler', [[false, 'Стандартный'], [true, 'Со спойлером']]);
+  const hint = byId('paint-hint');
+  hint.hidden = profile.unlocked;
+  hint.textContent = 'Пройди испытание «До развилки» с прочностью 3/3, чтобы открыть «Рассвет».';
+  renderGarageCar();
+  garagePicker.showModal();
 }
 
 function showModes() {
@@ -234,7 +353,7 @@ function showModes() {
   offerMode(modes, daily, `${daily.date} UTC · ${record ? `Рекорд дня: ${pointsFormat.format(record.score)}` : daily.goal}`);
   for (const [name, choices] of [
     ['Испытания', ['challenge', 'passes', 'highway', 'exit']],
-    ['Тренировка', ['narrow', 'gap']],
+    ['Тренировка', ['firstPass', 'narrow', 'gap']],
   ]) {
     const heading = document.createElement('h3');
     heading.textContent = name;
@@ -246,23 +365,36 @@ function showModes() {
     }
     modes.append(heading, list);
   }
-  const dates = Object.keys(profile.daily).filter(date => date !== daily.date).sort().reverse();
-  byId('daily-archive').hidden = dates.length === 0;
-  for (const date of dates) offerMode(history, { ...dailyEvent(date), title: date }, `Рекорд: ${pointsFormat.format(profile.daily[date].score)}`);
-  updatePaintPicker();
+  const recentDates = Array.from({ length: 7 }, (_, index) =>
+    new Date((daily.seed - index - 1) * DAY_MS).toISOString().slice(0, 10));
+  const dates = [...new Set([...recentDates, ...Object.keys(profile.daily)])].filter(date => date < daily.date);
+  for (const date of dates.sort().reverse()) {
+    const best = profile.daily[date];
+    const event = { ...dailyEvent(date), title: date };
+    offerMode(history, event, best ? `Рекорд: ${pointsFormat.format(best.score)}` : event.goal);
+  }
+  renderMastery();
   modePicker.showModal();
 }
 
 function recordEvent(event, success) {
-  if (!success || testResults) return '';
+  if (testResults) return '';
   if (event.date) {
-    const best = Math.max(profile.daily[event.date]?.score ?? 0, race.score);
-    profile.daily[event.date] = { score: best };
-    const oldDates = Object.keys(profile.daily).sort().slice(0, -7);
-    for (const date of oldDates) delete profile.daily[date];
+    // Updating the insertion order keeps the last fourteen routes actually played.
+    delete profile.routePasses[event.date];
+    profile.routePasses[event.date] = race.passes;
+    for (const date of Object.keys(profile.routePasses).slice(0, -14)) delete profile.routePasses[date];
+    if (success) {
+      const best = Math.max(profile.daily[event.date]?.score ?? 0, race.score);
+      profile.daily[event.date] = { score: best };
+      for (const date of Object.keys(profile.daily).sort().slice(0, -7)) delete profile.daily[date];
+      writeSave(PROFILE_KEY, profile);
+      return `Очки: ${pointsFormat.format(race.score)} · Рекорд маршрута: ${pointsFormat.format(best)}`;
+    }
     writeSave(PROFILE_KEY, profile);
-    return `Очки: ${pointsFormat.format(race.score)} · Рекорд маршрута: ${pointsFormat.format(best)}`;
+    return '';
   }
+  if (!success) return '';
   const key = Object.keys(EVENTS).find(name => EVENTS[name] === event);
   if (key && !profile.completed.includes(key)) profile.completed.push(key);
   if (event === EVENTS.challenge && !profile.unlocked) {
@@ -276,6 +408,7 @@ function recordEvent(event, success) {
 
 if (testResults) {
   challengeButton.hidden = true;
+  garageButton.hidden = true;
   const report = byId('playtest-report');
   report.hidden = false;
   byId('playtest-download').addEventListener('click', downloadPlaytestReport);
@@ -332,7 +465,7 @@ function hill(z, course) {
 
 function laneLayout(position, branch) {
   if (branch) return smooth((position - EXIT_START) / 200) * (1 - smooth((position - 1430) / 150));
-  return smooth((position - 225) / 145) * (1 - smooth((position - 600) / 145));
+  return smooth((position - NARROW_ENTRY) / 145) * (1 - smooth((position - NARROW_END) / 145));
 }
 
 function roadHalf(position, branch) {
@@ -379,14 +512,14 @@ function newRace(event = null) {
   const from = event?.from ?? 0;
   const course = [makeSection(0, 0, 23 + seed), makeSection(1, 0, 45 + seed)];
   const training = from > 0;
-  const carZ = training ? from + (event.merge ? 73 : 65) : 157;
+  const carZ = training ? from + (event.trafficGap ?? 65) : 157;
   const lane = training ? 1 : -1;
   const traffic = [{
-    z: carZ, x: lane * HALF_ROAD * .66, lane, v: training ? 19 : 22, branch: 0, phase: 0,
+    z: carZ, x: lane * HALF_ROAD * .66, lane, v: event?.trafficSpeed ?? (training ? 19 : 22), branch: 0, phase: 0,
     model: 'hatch', paint: 'amber', changeAt: event?.merge ? .25 : Infinity,
   }];
   return {
-    kind: event ? 'challenge' : 'endless', event, seed, practiceMerge: false,
+    kind: event ? 'challenge' : 'endless', event, seed, practiceMerge: false, narrowClean: false,
     z: from, x: 0, v: training ? 20 : 0, lateral: 0, yaw: 0, slip: 0, elapsed: 0, countdown: 2.5,
     heldSteer: 0, steerTime: 0, steerMemory: 0, reversalSlip: 0, cameraZoom: 0, cameraOffset: 0,
     suspension: { roll: 0, pitch: 0, heave: 0, rollVelocity: 0, pitchVelocity: 0, heaveVelocity: 0 }, sparks: [],
@@ -403,6 +536,13 @@ function announce(message, duration = 1.9) {
 }
 
 function start(event = null, retry = false) {
+  if (!testResults && !retry) {
+    const lastMode = event?.date ?? Object.keys(EVENTS).find(key => EVENTS[key] === event) ?? null;
+    if (lastMode !== profile.lastMode) {
+      profile.lastMode = lastMode;
+      writeSave(PROFILE_KEY, profile);
+    }
+  }
   race = newRace(event);
   if (retry) race.countdown = 1;
   if (event) hud['challenge-label'].textContent = event.title;
@@ -418,10 +558,14 @@ function setMode(nextMode) {
   const showSummary = showProgress || nextMode === 'finished';
   gameScreen.classList.toggle('summary-screen', showSummary);
   progressDetail.hidden = true;
+  resumeButton.hidden = true;
+  saveGoalButton.hidden = true;
   masteryDetail.hidden = true;
   resultStats.hidden = !showProgress;
   challengeButton.hidden = nextMode !== 'intro' || Boolean(testResults);
-  menuButton.hidden = Boolean(testResults) || !(finished || nextMode === 'paused');
+  garageButton.hidden = nextMode !== 'intro' || Boolean(testResults);
+  menuButton.hidden = !(finished || nextMode === 'paused') || Boolean(testResults && !(exitPlaytest && finished));
+  gameScreen.classList.toggle('summary-choice', finished && !menuButton.hidden);
   overlay.hidden = nextMode === 'running';
   hud.hud.hidden = nextMode === 'intro' || showSummary;
   hud['hud-challenge'].hidden = nextMode === 'intro' || race.kind !== 'challenge';
@@ -435,6 +579,7 @@ function setMode(nextMode) {
   if (nextMode === 'intro') {
     setOverlay('', '', '', 'В путь');
     byId('title').replaceChildren('Последний', document.createElement('br'), 'свет');
+    updateReturnAction();
   } else if (nextMode === 'paused') {
     setOverlay('ЗАЕЗД ПРИОСТАНОВЛЕН', 'Пауза', race.event?.goal ?? '', 'Продолжить');
   } else if (finished && race.kind === 'challenge') {
@@ -442,13 +587,22 @@ function setMode(nextMode) {
     const reached = race.z >= event.finish;
     const success = reached && race.hitsLeft > 0 && (!event.intact || race.hitsLeft === MAX_HITS)
       && race.passes >= (event.passes ?? 0) && (!event.merge || race.practiceMerge)
+      && (!event.cleanNarrow || race.narrowClean)
       && (event.branch === undefined || race.course[0].choice === event.branch);
     const detail = reached ? `Прочность: ${race.hitsLeft}/${MAX_HITS} · Чистые обгоны: ${race.passes}`
       : `Машина разбита. Пройдено ${challengePercent()}% пути.`;
+    const previousPasses = profile.routePasses[event.date];
     const award = recordEvent(event, success);
     if (award) {
       masteryDetail.textContent = award;
       masteryDetail.hidden = false;
+    }
+    if (previousPasses !== undefined) {
+      const change = race.passes - previousPasses;
+      progressDetail.textContent = change
+        ? `Чистые обгоны: ${change > 0 ? '+' : ''}${pointsFormat.format(change)} к прошлой попытке`
+        : 'Столько же чистых обгонов, сколько в прошлой попытке';
+      progressDetail.hidden = false;
     }
     setOverlay(event.title, success ? 'Цель выполнена' : 'Цель не выполнена', detail, 'Повторить');
   } else if (finished) {
@@ -477,7 +631,10 @@ function setMode(nextMode) {
     }
     setOverlay('ЗАЕЗД ЗАВЕРШЁН', 'Машина разбита', showProgress ? '' : detail, 'Повторить');
   }
-  playButton.focus({ preventScroll: true });
+  if (finished) updateGoalAction();
+  overlay.scrollTop = 0;
+  const focusHeading = finished && (!testResults || playtest === 'exit-heading');
+  (focusHeading ? byId('title') : playButton).focus({ preventScroll: true });
 }
 
 function setOverlay(eyebrow, title, description, action) {
@@ -523,12 +680,31 @@ function chooseRoad(state = race) {
   const offset = exitOffset(section, position);
   const tookExit = Math.abs(state.x - offset) < Math.abs(state.x);
   section.choice = Number(tookExit);
+  if (state === race && state.hitsLeft > 0 && Math.abs(state.x - (tookExit ? offset : 0)) <= roadHalf(position, section.choice)) {
+    markMastery(tookExit ? 'exit' : 'highway');
+  }
   if (tookExit) {
     state.x -= offset;
     if (state === race && !race.damageFor) announce('СЪЕЗД', 1.2);
   }
   state.course[index + 1] = nextSection(index, section, section.choice);
   state.course[index + 2] = nextSection(index + 1, state.course[index + 1], 0);
+}
+
+function updateNarrowMastery(previous) {
+  if (testResults || race.narrowClean || (!race.event?.cleanNarrow && profile.mastery.includes('narrow'))) return;
+  const sectionStart = Math.floor(race.z / SECTION_LENGTH) * SECTION_LENGTH;
+  const entry = sectionStart + NARROW_ENTRY;
+  if (race.narrowingAttempt?.sectionStart !== sectionStart && previous.z < entry && race.z >= entry) {
+    race.narrowingAttempt = { sectionStart, hitsLeft: previous.hitsLeft };
+  }
+  const attempt = race.narrowingAttempt;
+  const finish = sectionStart + NARROW_END;
+  if (attempt?.sectionStart === sectionStart && previous.z < finish && race.z >= finish
+      && race.hitsLeft > 0 && race.hitsLeft === attempt.hitsLeft) {
+    race.narrowClean = true;
+    markMastery('narrow');
+  }
 }
 
 function update(dt) {
@@ -538,7 +714,7 @@ function update(dt) {
     return;
   }
 
-  const previousPlayer = { x: race.x, z: race.z };
+  const previousPlayer = { x: race.x, z: race.z, hitsLeft: race.hitsLeft };
   const previousSpeed = race.v;
   const previousLateral = race.lateral;
   const gas = pressed('gas');
@@ -602,6 +778,7 @@ function update(dt) {
 
   spawnTraffic();
   updateVehicles(dt, previousPlayer);
+  updateNarrowMastery(previousPlayer);
   chooseRoad();
   if (race.event && (!race.hitsLeft || race.z >= race.event.finish)) setMode('finished');
   else if (!race.hitsLeft) setMode('lost');
@@ -722,6 +899,7 @@ function scoreOvertake(clearance) {
   const previousMultiplier = race.multiplier;
   race.multiplier += tier.bonus;
   race.passes++;
+  markMastery('overtake');
   race.streak++;
   race.bestStreak = Math.max(race.bestStreak, race.streak);
   race.rewards.push({ kind: tier.kind, phrase, points, bonus: tier.bonus, previousMultiplier,
@@ -893,12 +1071,12 @@ function rect(color, x, y, width, height) {
   ctx.fillRect(Math.round(x), Math.round(y), Math.ceil(width), Math.ceil(height));
 }
 
-function polygon(color, points) {
-  ctx.fillStyle = color;
-  ctx.beginPath();
-  for (const [x, y] of points) ctx.lineTo(Math.round(x), Math.round(y));
-  ctx.closePath();
-  ctx.fill();
+function polygon(color, points, context = ctx) {
+  context.fillStyle = color;
+  context.beginPath();
+  for (const [x, y] of points) context.lineTo(Math.round(x), Math.round(y));
+  context.closePath();
+  context.fill();
 }
 
 const skyColors = [
@@ -1128,6 +1306,7 @@ function drawRoad(a, b, light) {
 
 const paints = {
   player: ['#702445', '#c83153', '#f46675'],
+  midnight: ['#342650', '#625cb4', '#b0a5f5'],
   dawn: ['#266681', '#60b7bd', '#c6f6d6'],
   amber: ['#74455a', '#b57359', '#e4ae77'], teal: ['#164d61', '#427d8b', '#86b0ae'],
   rose: ['#604357', '#966473', '#ce94a0'], cream: ['#60536c', '#948d88', '#ddd1ac'],
@@ -1141,7 +1320,9 @@ const carModels = {
   wagon: { width: 10.6, length: 16.1, wheelbase: 19.3, belt: 7.4, nose: 6.8, roof: 14.6, cabinBack: -15.0, cabinFront: 7.0, roofBack: -13.4, roofFront: 3.0, cabinWidth: .91 },
 };
 
-function drawCar(x, y, size, paint, { model = 'sedan', brake = false, yaw = 0, signal = 0, suspension } = {}) {
+function drawCar(x, y, size, paint, {
+  model = 'sedan', brake = false, yaw = 0, signal = 0, suspension, spoiler = false, context = ctx,
+} = {}) {
   const [shade, body, highlight] = paints[paint];
   const car = carModels[model];
   const { width, length, belt, nose } = car;
@@ -1155,7 +1336,7 @@ function drawCar(x, y, size, paint, { model = 'sedan', brake = false, yaw = 0, s
     x + (wide * cos + depth * sin) * size,
     y - ((depth * cos - wide * sin) * .38 + height + 3
       + (sprungBody ? sprungBody.heave + wide * sprungBody.roll + depth * sprungBody.pitch : 0)) * size,
-  ]));
+  ]), context);
   const level = (wide, back, front, height, offset = 0, frontHeight = height, frontWidth = wide) => [
     [offset - wide, back, height], [offset + wide, back, height],
     [offset + frontWidth, front, frontHeight], [offset - frontWidth, front, frontHeight],
@@ -1243,6 +1424,15 @@ function drawCar(x, y, size, paint, { model = 'sedan', brake = false, yaw = 0, s
   if (sport && rear) {
     panel('#211927', -8.6, -6.8, 1.38, 2.18, end);
     panel('#211927', 6.8, 8.6, 1.38, 2.18, end);
+  }
+  if (sport && spoiler) {
+    const back = -length - .5;
+    const front = -length + 3.5;
+    for (const mount of [-6.5, 6.5]) {
+      panel(shade, mount - .7, mount + .7, belt - .25, belt + 3.2, back + 1.5);
+    }
+    panel(shade, -width * .93, width * .93, belt + 2.5, belt + 3.3, back);
+    shape(highlight, level(width * .93, back, front, belt + 3.3));
   }
 }
 
@@ -1518,7 +1708,7 @@ function render() {
   if (state.hit > .12 && Math.floor(state.hit * 22) % 2 === 0) ctx.globalAlpha = .55;
   const playerScale = player.k * CAR_WIDTH_SCALE;
   drawCar(playerX, player.y, playerScale, profile.paint, {
-    model: 'sport', brake: state.braking, yaw: state.yaw, suspension: state.suspension,
+    model: 'sport', brake: state.braking, yaw: state.yaw, suspension: state.suspension, spoiler: profile.spoiler,
   });
   ctx.globalAlpha = 1;
   for (const car of cars.filter((car) => car.z >= z - 22 && car.z < z).sort((a, b) => b.z - a.z)) {
@@ -1759,16 +1949,27 @@ playButton.addEventListener('click', () => {
     return;
   }
   const retry = mode === 'lost' || mode === 'finished';
-  if (testResults && retry) {
-    testResults.repeats++;
-    const attempt = testResults.attempts[testResults.finished - 1];
-    if (attempt) attempt.repeatDelay = (clickedAt - attempt.finishedAt) / 1000;
-    updatePlaytestReport();
-  }
+  if (testResults && retry) recordPlaytestDecision('repeats', clickedAt);
   start(mode === 'intro' ? null : race.event, retry);
 });
 challengeButton.addEventListener('click', showModes);
-menuButton.addEventListener('click', () => setMode('intro'));
+garageButton.addEventListener('click', showGarage);
+resumeButton.addEventListener('click', () => {
+  const event = returnEvent();
+  if (!event || testResults) return;
+  initAudio();
+  start(event);
+});
+saveGoalButton.addEventListener('click', () => {
+  profile.goal = profile.goal ? null : nextPersonalGoal() ?? null;
+  writeSave(PROFILE_KEY, profile);
+  updateGoalAction();
+});
+updateReturnAction();
+menuButton.addEventListener('click', () => {
+  if (exitPlaytest && mode === 'lost') recordPlaytestDecision('returns');
+  setMode('intro');
+});
 pauseButton.addEventListener('click', togglePause);
 soundButton.addEventListener('click', () => {
   muted = !muted;

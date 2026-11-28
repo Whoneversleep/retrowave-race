@@ -51,7 +51,7 @@
       <div class="overlay" id="overlay">
         <div class="intro">
           <p id="eyebrow" hidden></p>
-          <h1 id="title">Последний<br>свет</h1>
+          <h1 id="title" tabindex="-1">Последний<br>свет</h1>
           <p id="description" hidden></p>
           <dl class="result-stats" id="result-stats" hidden>
             <div><dt>Счёт</dt><dd id="result-score"></dd></div>
@@ -63,8 +63,11 @@
           <div class="overlay-actions">
             <button class="primary" id="play" type="button">В путь</button>
             <button class="secondary" id="challenge" type="button">Режимы</button>
+            <button class="secondary" id="garage" type="button">Гараж</button>
             <button class="secondary" id="menu" type="button" hidden>В меню</button>
+            <button class="secondary" id="resume" type="button" hidden></button>
           </div>
+          <button class="secondary goal-save" id="goal-save" type="button" aria-pressed="false" hidden></button>
         </div>
       </div>
     </section>
@@ -87,15 +90,27 @@
   </main>
   <dialog class="mode-picker" id="mode-picker" aria-labelledby="mode-title">
     <header><h2 id="mode-title">Режимы</h2><form method="dialog"><button class="secondary" type="submit">Закрыть</button></form></header>
+    <details class="mode-details">
+      <summary>Карта мастерства <span id="mastery-count"></span></summary>
+      <ul class="mastery-list" id="mastery-list"></ul>
+    </details>
     <div id="mode-list"></div>
+    <details class="mode-details">
+      <summary>Архив заездов дня</summary>
+      <div class="mode-list" id="daily-history"></div>
+    </details>
+  </dialog>
+  <dialog class="mode-picker garage-picker" id="garage-picker" aria-labelledby="garage-title">
+    <header><h2 id="garage-title">Гараж</h2><form method="dialog"><button class="secondary" type="submit">Закрыть</button></form></header>
+    <canvas class="garage-preview" id="garage-preview" width="288" height="108" aria-label="Предпросмотр автомобиля"></canvas>
     <section class="mode-profile" aria-labelledby="paint-title">
       <h3 id="paint-title">Окраска</h3>
-      <div class="paint-options" id="paint-options"></div>
-      <p id="paint-hint"></p>
+      <div class="garage-options" id="paint-options"></div>
+      <p id="paint-hint" hidden></p>
     </section>
-    <section aria-labelledby="archive-title" id="daily-archive" hidden>
-      <h3 id="archive-title">Прошлые заезды дня</h3>
-      <div id="daily-history"></div>
+    <section class="mode-profile" aria-labelledby="bodywork-title">
+      <h3 id="bodywork-title">Кузов</h3>
+      <div class="garage-options" id="bodywork-options"></div>
     </section>
   </dialog>
 </body>
