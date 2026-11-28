@@ -10,6 +10,7 @@ const overlay = byId('overlay');
 const gameScreen = byId('game-screen');
 const pauseButton = byId('pause');
 const soundButton = byId('sound');
+const musicButton = byId('music');
 const playButton = byId('play');
 const challengeButton = byId('challenge');
 const garageButton = byId('garage');
@@ -33,6 +34,7 @@ const testResults = Object.hasOwn(PLAYTEST_LABELS, playtest)
   : null;
 const PROGRESS_KEY = 'last-light-progress-v1';
 const PROFILE_KEY = 'last-light-profile-v1';
+const MUSIC_KEY = 'last-light-music-muted';
 
 const WIDTH = 320;
 const HEIGHT = 224;
@@ -113,6 +115,7 @@ let race;
 let lastFrame;
 let accumulated = 0;
 let muted = false;
+let musicMuted = readSave(MUSIC_KEY) === true;
 let audio;
 let displayedReward;
 let rewardAnimation;
@@ -544,6 +547,7 @@ function start(event = null, retry = false) {
     }
   }
   race = newRace(event);
+  audio?.music?.reset(race.seed);
   if (retry) race.countdown = 1;
   if (event) hud['challenge-label'].textContent = event.title;
   setMode('running');
@@ -551,6 +555,7 @@ function start(event = null, retry = false) {
 
 function setMode(nextMode) {
   mode = nextMode;
+  if (nextMode !== 'running') audio?.music?.pause();
   accumulated = 0;
   gameScreen.classList.toggle('menu-screen', nextMode === 'intro');
   const finished = nextMode === 'lost' || nextMode === 'finished';
@@ -1851,13 +1856,16 @@ function initAudio() {
     motor.start();
     motorBody.start();
     wind.start();
-    audio = { context, motor, motorBody, gain, filter, windFilter, windGain, effects };
+    const music = typeof SynthwaveScore === 'function' ? new SynthwaveScore(context) : null;
+    if (race) music?.reset(race.seed);
+    audio = { context, motor, motorBody, gain, filter, windFilter, windGain, effects, music };
   }
-  if (audio.context.state === 'suspended') audio.context.resume().catch(() => {});
+  if (!['running', 'closed'].includes(audio.context.state)) audio.context.resume().catch(() => {});
 }
 
 function playOvertakeSound(kind) {
   if (!audio || muted || audio.context.state !== 'running') return;
+  audio.music?.duck();
   const { context, effects } = audio;
   const notes = kind === 'close' ? [494, 659, 784] : kind === 'near' ? [440, 587] : [392];
   for (const [index, frequency] of notes.entries()) {
@@ -1892,6 +1900,16 @@ function updateAudio() {
   windFilter.frequency.setTargetAtTime(420 + speed * 15, now, .1);
   windGain.gain.setTargetAtTime(active ? .067 * speedRatio ** 2 : 0, now, .075);
   effects.gain.setTargetAtTime(active ? 1 : 0, now, .025);
+  const section = race && roadSection(race.course, race.z);
+  audio.music?.update({
+    active: active && !musicMuted,
+    speed: Math.min(1, speedRatio),
+    gas: pressed('gas'),
+    offroad: Boolean(race?.offroad),
+    collision: (race?.damageFor ?? 0) > 0,
+    scenic: Boolean(section?.scenic || section?.choice === 1),
+    night: clamp((race?.z ?? 0) / DUSK_DISTANCE, 0, 1),
+  });
 }
 
 const keymap = { ArrowUp: 'gas', ArrowLeft: 'left', ArrowRight: 'right',
@@ -1974,7 +1992,17 @@ pauseButton.addEventListener('click', togglePause);
 soundButton.addEventListener('click', () => {
   muted = !muted;
   soundButton.setAttribute('aria-pressed', String(!muted));
-  if (mode === 'running') initAudio();
+  if (muted) audio?.music?.pause();
+  else if (mode === 'running') initAudio();
+});
+musicButton.disabled = !window.AudioContext || typeof SynthwaveScore !== 'function';
+musicButton.setAttribute('aria-pressed', String(!musicMuted));
+musicButton.addEventListener('click', () => {
+  musicMuted = !musicMuted;
+  musicButton.setAttribute('aria-pressed', String(!musicMuted));
+  writeSave(MUSIC_KEY, musicMuted);
+  if (musicMuted) audio?.music?.pause();
+  else if (mode === 'running') initAudio();
 });
 
 const lyricSigns = [
