@@ -290,19 +290,21 @@ function dailyEvent(date = new Date().toISOString().slice(0, 10)) {
   };
 }
 
-function offerMode(list, event, detail = event.goal) {
+function offerMode(list, event) {
   const button = document.createElement('button');
   button.type = 'button';
-  button.className = 'mode-option';
-  const copy = document.createElement('small');
-  copy.textContent = detail;
-  button.append(event.title, copy);
+  button.className = 'primary';
+  button.textContent = 'Начать рейс';
   button.addEventListener('click', () => {
     modePicker.close();
     initAudio();
     start(event);
   });
-  list.append(button);
+  const title = document.createElement('h3');
+  title.textContent = event.title;
+  const goal = document.createElement('p');
+  goal.textContent = event.goal;
+  list.append(title, goal, button);
 }
 
 function showGarageOptions(id, field, choices) {
@@ -329,11 +331,15 @@ function showGarageOptions(id, field, choices) {
   }
 }
 
-function renderGarageCar() {
-  const context = garagePreview.getContext('2d');
-  context.clearRect(0, 0, garagePreview.width, garagePreview.height);
+function renderVehiclePreview(canvas, paint, scale, options) {
+  const context = canvas.getContext('2d');
+  context.clearRect(0, 0, canvas.width, canvas.height);
   polygon('#171021', [[70, 90], [208, 88], [228, 101], [91, 102]], context);
-  drawCar(144, 90, 4.2, profile.paint, { model: 'sport', yaw: .54, spoiler: profile.spoiler, context });
+  drawCar(144, 90, scale, paint, { yaw: .54, ...options, context });
+}
+
+function renderGarageCar() {
+  renderVehiclePreview(garagePreview, profile.paint, 4.2, { model: 'sport', spoiler: profile.spoiler });
 }
 
 function showGarage() {
@@ -350,6 +356,7 @@ function showModes() {
   const modes = byId('mode-list');
   modes.replaceChildren();
   offerMode(modes, EVENTS.cargo);
+  renderVehiclePreview(byId('cargo-preview'), 'delivery', 3.35, { model: 'kei', cargo: 6 });
   modePicker.showModal();
 }
 
@@ -533,7 +540,7 @@ function setMode(nextMode) {
   mode = nextMode;
   if (nextMode !== 'running') audio?.music?.pause();
   accumulated = 0;
-  gameScreen.classList.toggle('menu-screen', nextMode === 'intro');
+  gameScreen.dataset.view = nextMode;
   const finished = nextMode === 'lost' || nextMode === 'finished';
   const showProgress = finished && race.kind === 'endless' && playtest !== 'classic';
   const showSummary = showProgress || nextMode === 'finished';
@@ -1627,7 +1634,7 @@ function drawDepot(mark, point) {
   rect(pickup ? '#9bc5b2' : '#e3bd84', x - 36 * k, y - 55 * k, 72 * k, 13 * k);
   if (k > .2) {
     ctx.fillStyle = '#233544';
-    ctx.font = `bold ${Math.max(5, Math.round(8 * k))}px monospace`;
+    ctx.font = `500 ${Math.max(7, Math.round(10 * k))}px "IBM Plex Sans", sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillText(pickup ? 'ПОГРУЗКА' : 'ДОСТАВКА', x, y - 45 * k, 68 * k);
   }
@@ -1695,7 +1702,7 @@ function drawLandmark(mark, point) {
     rect('#673754', left + 6 * k, top + boardHeight / 2, boardWidth - 12 * k, 1);
     if (k >= .30) {
       ctx.fillStyle = mark.ink;
-      ctx.font = `bold ${Math.max(5, Math.round(15 * k))}px monospace`;
+      ctx.font = `500 ${Math.max(9, Math.round(17 * k))}px "IBM Plex Sans", sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillText(mark.lines[0], left + boardWidth / 2, top + 16 * k, boardWidth - 9 * k);
       ctx.fillText(mark.lines[1], left + boardWidth / 2, top + 34 * k, boardWidth - 9 * k);
@@ -1737,7 +1744,7 @@ function drawLandmark(mark, point) {
       rect('#201b35', left, y - size * 1.65, size * 2, size * 0.68);
       if (size >= 11) {
         ctx.fillStyle = '#ffd197';
-        ctx.font = `bold ${Math.max(5, Math.round(size * .19))}px monospace`;
+        ctx.font = `500 ${Math.max(8, Math.round(size * .21))}px "IBM Plex Sans", sans-serif`;
         ctx.textAlign = 'center';
         ctx.fillText(mark.side > 0 ? `${mark.depot ? 'БАЗА' : 'СЪЕЗД'} ›` : `‹ ${mark.depot ? 'БАЗА' : 'СЪЕЗД'}`, left + size, y - size * 1.25);
       }
@@ -2276,7 +2283,7 @@ soundButton.addEventListener('click', () => {
   if (muted) audio?.music?.pause();
   else if (mode === 'running') initAudio();
 });
-musicButton.disabled = !window.AudioContext || typeof SynthwaveScore !== 'function';
+musicButton.hidden = !window.AudioContext || typeof SynthwaveScore !== 'function';
 musicButton.setAttribute('aria-pressed', String(!musicMuted));
 musicButton.addEventListener('click', () => {
   musicMuted = !musicMuted;
