@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#100b1b">
   <title>Последний свет — аркадная гонка</title>
   <link rel="stylesheet" href="style.css">
-  <script src="music.js" defer></script>
+  <script src="music.js?v=darkwave-beat-3" defer></script>
   <script src="race.js" defer></script>
 </head>
 <body>
@@ -92,15 +92,7 @@
   </main>
   <dialog class="mode-picker" id="mode-picker" aria-labelledby="mode-title">
     <header><h2 id="mode-title">Режимы</h2><form method="dialog"><button class="secondary" type="submit">Закрыть</button></form></header>
-    <details class="mode-details">
-      <summary>Карта мастерства <span id="mastery-count"></span></summary>
-      <ul class="mastery-list" id="mastery-list"></ul>
-    </details>
     <div id="mode-list"></div>
-    <details class="mode-details">
-      <summary>Архив заездов дня</summary>
-      <div class="mode-list" id="daily-history"></div>
-    </details>
   </dialog>
   <dialog class="mode-picker garage-picker" id="garage-picker" aria-labelledby="garage-title">
     <header><h2 id="garage-title">Гараж</h2><form method="dialog"><button class="secondary" type="submit">Закрыть</button></form></header>
