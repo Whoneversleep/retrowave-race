@@ -4,7 +4,8 @@ const byId = (id) => document.getElementById(id);
 const ctx = byId('race').getContext('2d');
 const hud = Object.fromEntries(['hud', 'hud-dome', 'durability', 'health-lamps', 'speed', 'velocity',
   'route', 'message', 'score', 'multiplier', 'reward', 'reward-title', 'reward-points', 'reward-bonus',
-  'hud-challenge', 'challenge-label', 'challenge-percent', 'challenge-progress', 'route-detail']
+  'hud-challenge', 'challenge-label', 'challenge-percent', 'challenge-progress', 'route-detail', 'driving-tip',
+  'hud-speed', 'speed-caption']
   .map((id) => [id, byId(id)]));
 const overlay = byId('overlay');
 const gameScreen = byId('game-screen');
@@ -69,6 +70,15 @@ const TWO_LANES = HALF_ROAD * 2 / 3;
 const DUSK_DISTANCE = 4900;
 const STEP = 1 / 120;
 const MAX_HITS = 3;
+const DAMAGE_RECOVERY = .95;
+const MARK_LIFE = 2.4;
+const MARK_LIMIT = 220;
+const DRAFT_GAP = 135;
+const DRAFT_WIDTH = 34;
+const DRAFT_BUILD = .55;
+const DRAFT_RELEASE = .7;
+const BOOST_TIME = 1.35;
+const BOOST_SPEED = .06;
 const DAY_MS = 86400000;
 const CARGO_ZONE_START = 1370;
 const CARGO_ZONE_END = 1490;
@@ -508,6 +518,7 @@ function newRace(event = null) {
     z: from, x: 0, v: training ? 20 : 0, lateral: 0, yaw: 0, slip: 0, elapsed: 0, countdown: 2.5,
     heldSteer: 0, steerTime: 0, steerMemory: 0, reversalSlip: 0, cameraZoom: 0, cameraOffset: 0,
     suspension: { roll: 0, pitch: 0, heave: 0, rollVelocity: 0, pitchVelocity: 0, heaveVelocity: 0 }, sparks: [],
+    marks: [], markTimer: 0, draftCharge: 0, drafting: false, boost: 0, boosts: 0,
     nextTraffic: 0, nextTrafficAt: 115, course, traffic,
     notice: '', noticeFor: 0,
     hit: 0, damageFor: 0, hitsLeft: MAX_HITS, offroad: false, braking: false,
@@ -539,6 +550,10 @@ function start(event = null, retry = false) {
 function setMode(nextMode) {
   mode = nextMode;
   if (nextMode !== 'running') audio?.music?.pause();
+  if (nextMode !== 'running' && audio) {
+    const now = audio.context.currentTime;
+    for (const gain of [audio.gain, audio.windGain, audio.effects]) gain.gain.setTargetAtTime(0, now, .025);
+  }
   accumulated = 0;
   gameScreen.dataset.view = nextMode;
   const finished = nextMode === 'lost' || nextMode === 'finished';
@@ -570,7 +585,8 @@ function setMode(nextMode) {
     byId('title').replaceChildren('Последний', document.createElement('br'), 'свет');
     updateReturnAction();
   } else if (nextMode === 'paused') {
-    setOverlay('ЗАЕЗД ПРИОСТАНОВЛЕН', 'Пауза', race.event?.goal ?? '', 'Продолжить');
+    setOverlay('ЗАЕЗД ПРИОСТАНОВЛЕН', 'Пауза',
+      `${race.event?.goal ?? 'Продолжи этот заезд, когда будет удобно.'} «В меню» завершит текущую попытку.`, 'Продолжить');
   } else if (finished && race.kind === 'cargo') {
     const delivered = race.cargo.phase === 'done';
     setOverlay('ГРУЗОВОЙ РЕЙС', delivered ? 'Груз доставлен' : 'Рейс прерван',
@@ -714,13 +730,17 @@ function update(dt) {
   const previousLateral = race.lateral;
   const gas = pressed('gas');
   const brake = !gas;
+  updateDraft(dt);
 
   const section = roadSection(race.course, race.z);
   const separation = section.choice === null ? Math.abs(exitOffset(section, sectionPosition(race.z))) : 0;
   const steer = Number(pressed('right')) - Number(pressed('left'));
   race.steerTime = steer === race.heldSteer && steer !== 0 ? Math.min(STEER_RAMP_TIME, race.steerTime + dt) : 0;
   race.heldSteer = steer;
-  const steerInput = steer * mix(.46, 1, smooth(race.steerTime / STEER_RAMP_TIME));
+  // Короткий ввод точнее на парковочной скорости; от 150 км/ч прежний отклик.
+  const lowSpeedResponse = 1 - smooth((race.v * KM_PER_HOUR - 45) / 105);
+  const steerRamp = mix(STEER_RAMP_TIME, .15, lowSpeedResponse);
+  const steerInput = steer * mix(mix(.46, .60, lowSpeedResponse), 1, smooth(race.steerTime / steerRamp));
   const curvature = roadCurvature(race.z);
   const slide = curvature * race.v ** 2 * 0.73;
   const surfaceGrip = mix(1, .52, smooth((16 - roadMargin(race.z, race.x)) / 19));
@@ -747,11 +767,22 @@ function update(dt) {
   race.x = clamp(race.x + race.lateral * dt, -HALF_ROAD - separation - 60, HALF_ROAD + separation + 60);
 
   race.offroad = roadMargin(race.z, race.x) < 3;
+  if (race.offroad) clearDraft();
   let acceleration = gas ? mix(25, 14, smooth(race.v / CRUISE_LIMIT)) : -LIFT_OFF_BRAKE;
   if (gas) acceleration -= race.slip * 5;
+  if (gas && race.drafting) acceleration += 7 * race.draftCharge;
+  if (gas && race.boost > 0) acceleration += 16;
   if (race.offroad) acceleration = Math.min(acceleration, race.v > 32 ? -39 : 9);
-  race.v = clamp(race.v + acceleration * dt, 0, race.cargo ? CARGO_SPEED_LIMIT : CRUISE_LIMIT);
+  const speedLimit = race.cargo ? CARGO_SPEED_LIMIT : CRUISE_LIMIT * (race.boost > 0 ? 1 + BOOST_SPEED : 1);
+  const nextSpeed = race.v + acceleration * dt;
+  if (nextSpeed > speedLimit) {
+    // Never accelerate past the limit, and let a spent boost bleed off gently.
+    race.v = Math.max(speedLimit, Math.min(nextSpeed, race.v) - 16 * dt);
+  } else {
+    race.v = Math.max(0, nextSpeed);
+  }
   race.braking = brake && previousSpeed > .5;
+  updateMarks(dt);
   const appliedAcceleration = (race.v - previousSpeed) / dt;
   const zoom = -.052 * clamp(appliedAcceleration / 46, -1, 1);
   race.cameraZoom = mix(race.cameraZoom, zoom, 1 - Math.exp(-5 * dt));
@@ -780,6 +811,65 @@ function update(dt) {
     else updateCargo(dt);
   } else if (race.event && (!race.hitsLeft || race.z >= race.event.finish)) setMode('finished');
   else if (!race.hitsLeft) setMode('lost');
+}
+
+// Sitting in a rival's wake charges a slingshot. It is deliberately unavailable in
+// the cargo run, where careful stopping matters more than speed.
+function draftTarget() {
+  if (race.cargo || race.hitsLeft <= 0 || race.v < 28 || roadMargin(race.z, race.x) < 3) return null;
+  let nearest = null;
+  for (const car of race.traffic) {
+    const gap = car.z - race.z;
+    if (gap <= 6 || gap > DRAFT_GAP) continue;
+    if (Math.abs(race.x - laneOffset(car)) > DRAFT_WIDTH) continue;
+    if (!nearest || gap < nearest.gap) nearest = { car, gap };
+  }
+  return nearest;
+}
+
+function clearDraft() {
+  race.drafting = false;
+  race.draftCharge = 0;
+  race.boost = 0;
+}
+
+function updateDraft(dt) {
+  if (race.cargo || race.damageFor > 0 || race.hitsLeft <= 0 || roadMargin(race.z, race.x) < 3) {
+    clearDraft();
+    return;
+  }
+  const aligned = Boolean(draftTarget());
+  const previous = race.draftCharge;
+  race.drafting = aligned;
+  race.draftCharge = aligned
+    ? Math.min(1, race.draftCharge + dt / DRAFT_BUILD)
+    : Math.max(0, race.draftCharge - dt / DRAFT_RELEASE);
+  race.boost = Math.max(0, race.boost - dt);
+  if (previous >= 1 && !aligned && race.boost <= 0) {
+    race.boost = BOOST_TIME;
+    race.boosts++;
+    race.draftCharge = 0;
+    announce('РЫВОК ИЗ СТРУИ', .9);
+    playBoostSound();
+  }
+}
+
+// Tyre marks make sliding and heavy braking readable behind the car. They live in
+// world space for a few seconds, so a clean line leaves a visible trace.
+function updateMarks(dt) {
+  for (const mark of race.marks) mark.age += dt;
+  while (race.marks.length && race.marks[0].age > MARK_LIFE) race.marks.shift();
+  race.markTimer = Math.max(0, race.markTimer - dt);
+  const drifting = race.slip > .12 && race.v > 12;
+  const braking = race.braking && race.v > 26;
+  if (race.markTimer > 0 || (!drifting && !braking)) return;
+  race.markTimer = drifting ? .022 : .045;
+  const strength = drifting ? clamp(race.slip * 2.4, .4, 1) : .42;
+  const wheel = race.cargo ? 3.4 : 4.4;
+  for (const side of [-1, 1]) {
+    race.marks.push({ z: race.z - 3.4, x: race.x + side * wheel, age: 0, strength });
+  }
+  if (race.marks.length > MARK_LIMIT) race.marks.splice(0, race.marks.length - MARK_LIMIT);
 }
 
 function cargoBaseMatches(index, cargo) {
@@ -851,11 +941,20 @@ function updateCargoHud() {
   const title = pickup ? 'ПОГРУЗКА' : 'РАЗГРУЗКА';
   hud['route-detail'].hidden = false;
   hud.route.textContent = cargo.active || cargo.opening || cargo.finishing ? title : `${title} · ${distance} М`;
-  const atBase = destination === index && race.course[index].choice === 1 && position >= CARGO_ZONE_START - 100;
+  // Точка начала торможения оставляет 0,35 с на реакцию и целится в середину зоны.
+  const stoppingDistance = race.v ** 2 / (2 * LIFT_OFF_BRAKE) * TRACK_UNITS_PER_METRE;
+  const reactionDistance = race.v * TRACK_UNITS_PER_METRE * .35;
+  const brakeAt = (CARGO_ZONE_START + CARGO_ZONE_END) / 2 - stoppingDistance - reactionDistance;
+  const atBase = destination === index && race.course[index].choice === 1
+    && position >= Math.min(CARGO_ZONE_START - 100, brakeAt);
   if (cargo.opening) hud['route-detail'].textContent = 'ОТКРЫВАЮТСЯ СТАВНИ';
   else if (cargo.finishing) hud['route-detail'].textContent = 'ЗАКРЫВАЮТСЯ СТАВНИ';
   else if (cargo.active) hud['route-detail'].textContent = `${pickup ? 'Загружаем' : 'Выгружаем'} ящики · ${cargo.boxes}/6 в кузове`;
-  else if (atBase) hud['route-detail'].textContent = Math.abs(race.x) > 28 ? 'ВСТАНЬ В ЦЕНТР ЗОНЫ' : 'ОТПУСТИ ГАЗ · ОСТАНОВИСЬ В ЗОНЕ';
+  else if (atBase) {
+    hud['route-detail'].textContent = Math.abs(race.x) > 28 ? 'ВСТАНЬ В ЦЕНТР ЗОНЫ'
+      : position < CARGO_ZONE_START && position < brakeAt ? `ПОДЪЕДЬ К ЗОНЕ · ${distance} М`
+      : 'ОТПУСТИ ГАЗ · ОСТАНОВИСЬ В ЗОНЕ';
+  }
   else hud['route-detail'].textContent = `СЪЕЗД ${race.course[destination]?.side < 0 || (!race.course[destination] && destination % 2) ? 'СЛЕВА ‹' : 'СПРАВА ›'} · ${cargo.boxes}/6 В КУЗОВЕ`;
   hud['challenge-label'].textContent = pickup ? 'ЗАГРУЗИТЬ ЯЩИКИ' : 'ДОСТАВИТЬ ЯЩИКИ';
   const completed = pickup ? cargo.boxes : CARGO_BOXES - cargo.boxes;
@@ -950,12 +1049,16 @@ function resolveContact(car, contact, sideGap, width) {
       car.yaw = 0;
       car.changeAt = race.elapsed + 5;
     }
-    race.hit = .54;
-    race.damageFor = .95;
     race.streak = 0;
-    const previous = race.hitsLeft;
-    race.hitsLeft = Math.max(0, race.hitsLeft - 1);
-    announce(`ПРОЧНОСТЬ ${previous}/${MAX_HITS} → ${race.hitsLeft}/${MAX_HITS}`, race.damageFor);
+    clearDraft();
+    // Resolve every physical contact, but give the driver time to recover from a pile-up.
+    if (race.damageFor <= 0) {
+      race.hit = .54;
+      race.damageFor = DAMAGE_RECOVERY;
+      const previous = race.hitsLeft;
+      race.hitsLeft = Math.max(0, race.hitsLeft - 1);
+      announce(`УДАР · ПРОЧНОСТЬ ${race.hitsLeft}/${MAX_HITS}`, DAMAGE_RECOVERY);
+    }
     const sideImpact = Math.abs(x) > .58 || Math.abs(sideGap) > width * .48;
     const spin = sideImpact && (closing > 19 || Math.abs(race.lateral) > 45);
     race.suspension.rollVelocity += x * .90;
@@ -993,8 +1096,10 @@ function scoreOvertake(clearance) {
   markMastery('overtake');
   race.streak++;
   race.bestStreak = Math.max(race.bestStreak, race.streak);
+  const milestone = race.streak % 3 === 0;
   race.rewards.push({ kind: tier.kind, phrase, points, bonus: tier.bonus, previousMultiplier,
-    multiplier: race.multiplier, remaining: tier.duration });
+    multiplier: race.multiplier, streak: race.streak, milestone,
+    remaining: Math.max(tier.duration, milestone ? 1.25 : 0) });
   playOvertakeSound(tier.kind);
 }
 
@@ -1170,56 +1275,6 @@ function polygon(color, points, context = ctx) {
   context.fill();
 }
 
-const skyColors = [
-  ['#352350', '#242047'], ['#53315f', '#362650'], ['#783966', '#50295b'],
-  ['#9d4673', '#693460'], ['#c65578', '#813765'], ['#df6a83', '#a9426d'],
-  ['#f08788', '#c05476'], ['#fa9a86', '#df6e85'], ['#ffaf8e', '#ed8c91'],
-];
-
-function sky(z, bend, light) {
-  for (let i = 0; i < skyColors.length; i++) {
-    const [day, dusk] = skyColors[i];
-    rect(day, 0, i * 12, WIDTH, 12);
-    ctx.globalAlpha = light;
-    rect(dusk, 0, i * 12, WIDTH, 12);
-    ctx.globalAlpha = 1;
-  }
-  for (let i = 0; i < 39; i++) {
-    const x = random(i + 925) * WIDTH;
-    const y = random(i + 551) * 52;
-    ctx.globalAlpha = (0.2 + light * 0.75) * (0.35 + random(i + 95) * 0.65);
-    rect('#ffceba', x, y, i % 13 === 0 ? 2 : 1, 1);
-  }
-  ctx.globalAlpha = 1;
-  const sunX = Math.round(228 - bend * 28);
-  const sunY = Math.round(60 + light * 19);
-  for (let y = -35; y <= 35; y++) {
-    if (y > 1 && y % 8 >= 5) continue;
-    const radius = Math.floor(Math.sqrt(36 ** 2 - y ** 2));
-    rect(y < -10 ? '#ffd192' : y < 10 ? '#ffaf8d' : '#ff879a', sunX - radius, sunY + y, radius * 2, 1);
-  }
-  rect('#e28691', 0, 94, WIDTH, 13);
-  for (let i = 0; i < 23; i++) {
-    const x = ((random(i + 64) * 350 - z * 0.025) % 350 + 350) % 350;
-    rect(i % 2 ? '#f9a49c' : '#a96183', x - 12, 96 + random(i + 76) * 11, 5 + random(i + 18) * 24, 1);
-  }
-  mountains(z, bend, 0.028, 91, '#713f6e', 0);
-  mountains(z, bend, 0.07, 102, '#462b59', 19);
-}
-
-function mountains(z, bend, speed, y, color, seed) {
-  const shift = z * speed + bend * 33;
-  const first = Math.floor(shift / 20);
-  const points = [[-22, 111]];
-  for (let i = 0; i < 19; i++) {
-    const x = (first + i) * 20 - shift;
-    const height = 3 + random(first + i + seed) * (seed ? 12 : 23);
-    points.push([x, y - height]);
-  }
-  points.push([WIDTH + 30, 111]);
-  polygon(color, points);
-}
-
 function projection(z, scene) {
   const distance = z - scene.z;
   const k = 92 * scene.zoom * scene.pedalZoom / (distance + CAMERA_DISTANCE * scene.zoom);
@@ -1337,6 +1392,8 @@ function drawHatchedIsland(a, b, first, second) {
   const run = 11;
   const period = 18;
   const leftExit = near[1].x < near[0].x;
+  // The island is guidance, not decoration: keep it quieter than the lane paint.
+  ctx.globalAlpha = fade * .55;
   for (let stripe = Math.floor((a.z - run) / period) * period; stripe < b.z + 2; stripe += period) {
     const start = Math.max(a.z, stripe - 1.5);
     const stop = Math.min(b.z, stripe + run + 1.5);
@@ -1346,18 +1403,26 @@ function drawHatchedIsland(a, b, first, second) {
       const across = clamp((z - stripe + direction * 1.5) / run, 0, 1);
       return [mix(mix(leftA, leftB, slice), mix(rightA, rightB, slice), leftExit ? 1 - across : across), mix(a.y, b.y, slice)];
     };
-    polygon('#d9c6c4', [edgeAt(start, -1), edgeAt(start, 1), edgeAt(stop, 1), edgeAt(stop, -1)]);
+    polygon('#bcadb0', [edgeAt(start, -1), edgeAt(start, 1), edgeAt(stop, 1), edgeAt(stop, -1)]);
   }
+  ctx.globalAlpha = 1;
 }
 
 function drawRoad(a, b, light) {
   if (Math.round(a.y) <= Math.round(b.y)) return;
   const band = Math.floor(a.z / ROAD_BAND_LENGTH) % 2 === 0;
-  rect(band ? '#332347' : '#302140', 0, b.y, WIDTH, a.y - b.y + 1);
-  const shoulder = light > .55 ? '#4a4059' : '#5c485c';
-  const pavement = light > .55 ? (band ? '#36314a' : '#38334c') : (band ? '#41394c' : '#433b4e');
-  const edgePaint = light > .55 ? '#d5c7d4' : '#e5d4cf';
-  const lanePaint = light > .55 ? '#bfb3c3' : '#d4c1c0';
+  // Adjacent bands share an integer edge: ground must never repaint a nearer road row.
+  const top = Math.round(b.y);
+  const bottom = Math.round(a.y);
+  const forest = a.scene.forest;
+  const colors = a.scene.colors;
+  rect(band ? colors.ground : colors.groundAlt, 0, top, WIDTH, bottom - top);
+  SceneryArt.coast(ctx, a, b, a.x - outerEdge(a, -1) - a.k * 42,
+    b.x - outerEdge(b, -1) - b.k * 42, light, band, forest);
+  const shoulder = colors.shoulder;
+  const pavement = band ? colors.pavement : colors.pavementAlt;
+  const edgePaint = colors.edge;
+  const lanePaint = colors.lane;
   for (let slot = a.roads.length - 1; slot >= 0; slot--) {
     const near = a.roads[slot];
     const far = b.roads[slot];
@@ -1551,6 +1616,8 @@ function drawCar(x, y, size, paint, {
       panel(signal > 0 ? '#ffda68' : '#a66e64', width * inner, width * .90,
         belt - (signal > 0 ? 1.95 : 1.12), belt - .50, end);
     }
+    // Стоп-сигнал виден и без звука; дополнительная полоса отличается также формой.
+    if (brake) panel('#ffe0ae', -width * .25, width * .25, belt - .25, belt + .30, end);
     panel(model === 'kei' ? '#ffd86e' : '#f4dca6', -1.8, 1.8, 3.58, 4.55, end);
   } else {
     panel('#302736', -width * .79, width * .79, 3.24, nose - .25, end);
@@ -1663,11 +1730,27 @@ function drawCargoTransfer(scene, playerX, playerY, playerScale) {
 
 function drawLandmark(mark, point) {
   const { x, y, k } = point;
+  if (mark.type === 'chevron') {
+    const side = -mark.direction;
+    SceneryArt.chevron(ctx, x + side * (outerEdge(point, side) + 16 * k), y, k, mark.direction);
+    return;
+  }
+  if (mark.type === 'lighthouse') {
+    SceneryArt.lighthouse(ctx, x - outerEdge(point, -1) - 108 * k, y, k, clamp(point.z / DUSK_DISTANCE, 0, 1));
+    return;
+  }
+  if (mark.type === 'scrub') {
+    const side = point.scene.forest > .5 && mark.seed % 2 ? -1 : 1;
+    SceneryArt.scrub(ctx, x + side * (outerEdge(point, side) + (27 + random(mark.seed + 91) * 30) * k),
+      y, k, mark.seed, point.scene.forest);
+    return;
+  }
   if (mark.type === 'depot') {
     drawDepot(mark, point);
     return;
   }
   if (mark.type === 'reflectors') {
+    const night = clamp(point.z / DUSK_DISTANCE, 0, 1);
     for (const [index, road] of point.roads.entries()) {
       if (road.opacity <= .08) continue;
       for (const side of [-1, 1]) {
@@ -1684,6 +1767,11 @@ function drawLandmark(mark, point) {
         if (covered) continue;
         ctx.globalAlpha = road.opacity;
         rect('#6c5474', post, y - 10 * k, 2 * k, 10 * k);
+        if (night > .3 && k > .18) {
+          ctx.globalAlpha = road.opacity * night * .34;
+          rect('#ffe0b0', post - k, y - 12 * k, 4 * k, 5 * k);
+          ctx.globalAlpha = road.opacity;
+        }
         rect('#ffd0a0', post, y - 10 * k, 2 * k, 3 * k);
       }
     }
@@ -1752,6 +1840,31 @@ function drawLandmark(mark, point) {
   }
 }
 
+function drawSkidMarks(scene, state) {
+  const marks = state.marks ?? [];
+  if (!marks.length) return;
+  // Each sample becomes a short quad running off the bottom edge. Overlapping quads
+  // read as a continuous skid instead of a dotted line the perspective would hide.
+  for (let i = marks.length - 1; i >= 0; i--) {
+    const mark = marks[i];
+    // Marks are appended by increasing z, so the older ones are all off-screen too.
+    if (mark.z < scene.z - 46) break;
+    const fade = 1 - mark.age / MARK_LIFE;
+    if (fade <= .04) continue;
+    const head = projection(mark.z + 1.2, scene);
+    const tail = projection(mark.z - 5, scene);
+    if (head.k < .2 || head.y > HEIGHT + 12) continue;
+    const headX = head.x + mark.x * head.k;
+    const tailX = tail.x + mark.x * tail.k;
+    const headWidth = Math.max(1, 1.3 * head.k);
+    const tailWidth = Math.max(1, 2.1 * tail.k);
+    ctx.globalAlpha = fade * mark.strength * .7;
+    polygon('#140f19', [[headX - headWidth / 2, head.y], [headX + headWidth / 2, head.y],
+      [tailX + tailWidth / 2, tail.y], [tailX - tailWidth / 2, tail.y]]);
+  }
+  ctx.globalAlpha = 1;
+}
+
 function drawHeadlights(state, scene, visibility) {
   const section = roadSection(state.course, state.z);
   const branch = section.choice ?? Number(Math.abs(state.x - exitOffset(section, sectionPosition(state.z))) < Math.abs(state.x));
@@ -1789,13 +1902,16 @@ function drawHeadlights(state, scene, visibility) {
         if (points.some(point => !point)) continue;
         const depth = Math.min(...points.map(point => point.z - scene.z));
         const cutoff = visibility.find(row => row.depth >= depth)?.horizon ?? HEIGHT;
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0, 0, WIDTH, Math.ceil(cutoff + 2));
-        ctx.clip();
+        const clipped = cutoff + 2 < HEIGHT && points.some(point => Math.round(point.y) > Math.ceil(cutoff + 2));
+        if (clipped) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, WIDTH, Math.ceil(cutoff + 2));
+          ctx.clip();
+        }
         ctx.globalAlpha = (.025 + night * .035) * (1 - band / 8) ** 1.5 * Math.min(...points.map(point => point.opacity));
         polygon('#ffe3ae', points.map(point => [point.x, point.y]));
-        ctx.restore();
+        if (clipped) ctx.restore();
       }
     }
   }
@@ -1816,6 +1932,19 @@ function drawTrafficCar(car, point) {
   ctx.globalAlpha = opacity;
   drawCar(x, point.y, point.k * CAR_WIDTH_SCALE, car.paint, { model: car.model, yaw: car.yaw, brake: car.braking, signal });
   ctx.globalAlpha = 1;
+}
+
+function drawBoostFlames(x, y, scale, strength, time) {
+  const flicker = .68 + .32 * Math.sin(time * 57) * Math.sin(time * 23 + 1.1);
+  for (const side of [-1, 1]) {
+    const flameX = x + side * 6.6 * scale;
+    const flameY = y - 2.2 * scale;
+    const reach = (8 + 6 * flicker) * scale * strength;
+    polygon('#ff9d5c', [[flameX - 1.9 * scale, flameY], [flameX + 1.9 * scale, flameY],
+      [flameX + .7 * scale, flameY + reach], [flameX - .7 * scale, flameY + reach]]);
+    polygon('#ffe6a8', [[flameX - 1.0 * scale, flameY], [flameX + 1.0 * scale, flameY],
+      [flameX + .3 * scale, flameY + reach * .58], [flameX - .3 * scale, flameY + reach * .58]]);
+  }
 }
 
 function drawSpeedTrails(scene, intensity) {
@@ -1870,6 +1999,8 @@ function raceScene(state) {
   const section = roadSection(course, z);
   const chosen = section.choice ?? 0;
   const position = sectionPosition(z);
+  const previousForest = Number(course[index - 1]?.scenic ?? section.scenic);
+  const forest = mix(previousForest, Number(section.scenic), smooth(position / 260));
   const departure = section.choice === null ? 0 : smooth((position - EXIT_CHOICE) / EXIT_VISUAL_TRANSITION);
   const abandoned = 1 - chosen;
   const departureSide = section.side * (abandoned ? 1 : -1);
@@ -1878,7 +2009,7 @@ function raceScene(state) {
     const incomingBearing = (sectionCenter(section, position + 2, 0) - sectionCenter(section, position - 2, 0)) / 4;
     bearing = mix(incomingBearing, bearing, smooth((position - EXIT_CHOICE) / EXIT_CAMERA_TRANSITION));
   }
-  return { z, course, index, chosen, departure, abandoned, departureSide, cargo: state.cargo,
+  return { z, course, index, chosen, departure, abandoned, departureSide, cargo: state.cargo, forest,
     next: [nextSection(index, section, 0), nextSection(index, section, 1)],
     cameraSpeed, cameraOffset, x: state.x + cameraOffset, center: center(z, course), height: hill(z, course),
     bearing,
@@ -1890,7 +2021,9 @@ function render() {
   const scene = raceScene(state);
   const { z, course, cameraSpeed, cameraOffset } = scene;
   const light = clamp(z / DUSK_DISTANCE, 0, 1);
-  sky(z, scene.bearing + cameraOffset * .008, light);
+  scene.colors = SceneryArt.palette(light, scene.forest);
+  SceneryArt.sky(ctx, { z, bearing: scene.bearing + cameraOffset * .008, night: light,
+    forest: scene.forest, horizon: scene.horizon });
   rect('#302140', 0, 106, WIDTH, HEIGHT - 106);
 
   // Keep the closest horizon so a crest hides road and objects behind it.
@@ -1903,17 +2036,22 @@ function render() {
     const far = projection(sample, scene);
     visibility.push({ depth, horizon });
     if (far.y < horizon && near.y > far.y) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, WIDTH, Math.ceil(horizon));
-      ctx.clip();
-      drawRoad(near, far, light);
-      ctx.restore();
+      // Most adjoining bands end at the current horizon already. Only a band
+      // reappearing beyond a crest needs an extra clip; the canvas clips its own edges.
+      if (near.y > horizon && horizon < HEIGHT) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, WIDTH, Math.ceil(horizon));
+        ctx.clip();
+        drawRoad(near, far, light);
+        ctx.restore();
+      } else drawRoad(near, far, light);
     }
     horizon = Math.min(horizon, far.y);
     near = far;
   }
 
+  drawSkidMarks(scene, state);
   drawHeadlights(state, scene, visibility);
   const cars = state.traffic;
   const objects = cars.filter((car) => car.z >= z && car.z < z + 940)
@@ -1926,6 +2064,10 @@ function render() {
     const section = roadSection(course, entry);
     const lyric = lyricSigns[index % lyricSigns.length];
     signs.push({ ...lyric, z: entry + 490 }, { z: entry + 730, side: section.side, type: 'fork', depot: Boolean(state.cargo) });
+    if (!section.scenic) objects.push({ z: entry + 640, type: 'lighthouse' });
+    for (const offset of [220, 275, 330]) {
+      signs.push({ z: entry + offset, type: 'chevron', direction: -section.side, side: section.side });
+    }
     if (state.cargo && entry + 1500 > z - 26 && entry + 1500 < z + 800) {
       objects.push({ z: entry + 1500, type: 'depot', index });
     }
@@ -1938,6 +2080,11 @@ function render() {
     if (state.cargo && sectionPosition(palmZ) > 1250 && side === treeSection.side) continue;
     if (signs.some((sign) => sign.side === side && Math.abs(sign.z - palmZ) < 108)) continue;
     objects.push({ z: palmZ, type: treeSection.scenic ? 'pine' : 'palm', seed: i });
+  }
+  for (let i = Math.max(0, Math.floor(z / 105)); i * 105 < z + 470; i++) {
+    const scrubZ = i * 105 + 24;
+    if (state.cargo && sectionPosition(scrubZ) > CARGO_ZONE_START - 110) continue;
+    objects.push({ z: scrubZ, type: 'scrub', seed: i });
   }
   for (const mark of signs) {
     if (mark.z > z - 26 && mark.z < z + 800) objects.push(mark);
@@ -1964,7 +2111,8 @@ function render() {
 
   const player = projection(z, scene);
   const playerX = player.x + state.x * player.k;
-  if (mode !== 'intro') drawSpeedTrails(scene, smooth((cameraSpeed - .24) / .76));
+  const trailBoost = state.boost > 0 ? .45 : state.drafting ? .12 : 0;
+  if (mode !== 'intro') drawSpeedTrails(scene, clamp(smooth((cameraSpeed - .24) / .76) + trailBoost, 0, 1));
   if (state.v > 12 && (state.offroad || state.slip > .14)) {
     const count = state.offroad ? 12 : Math.ceil(state.slip * 12);
     for (let i = 0; i < count; i++) {
@@ -1976,13 +2124,16 @@ function render() {
     }
     ctx.globalAlpha = 1;
   }
-  if (state.hit > .12 && Math.floor(state.hit * 22) % 2 === 0) ctx.globalAlpha = .55;
+  if (!reducedMotion?.matches && state.hit > .12 && Math.floor(state.hit * 22) % 2 === 0) ctx.globalAlpha = .55;
   const playerScale = player.k * CAR_WIDTH_SCALE;
   drawCar(playerX, player.y, playerScale, state.cargo ? 'delivery' : profile.paint, {
     model: state.cargo ? 'kei' : 'sport', brake: state.braking, yaw: state.yaw, suspension: state.suspension,
     spoiler: !state.cargo && profile.spoiler,
     cargo: state.cargo ? state.cargo.boxes - Number(state.cargo.active && state.cargo.phase === 'delivery') : 0,
   });
+  if (state.boost > 0 && !state.cargo) {
+    drawBoostFlames(playerX, player.y, playerScale, Math.min(1, state.boost / .5), state.elapsed);
+  }
   ctx.globalAlpha = 1;
   for (const car of cars.filter((car) => car.z >= z - 22 && car.z < z).sort((a, b) => b.z - a.z)) {
     drawTrafficCar(car, projection(car.z, scene));
@@ -2007,11 +2158,23 @@ function updateHud() {
   }
   hud.speed.textContent = String(Math.round(race.v * KM_PER_HOUR)).padStart(3, '0');
   hud.velocity.style.width = `${Math.min(100, race.v / CRUISE_LIMIT * 100)}%`;
+  const boosting = race.boost > 0;
+  const drafting = !boosting && race.drafting && race.draftCharge > .08;
+  const caption = boosting ? 'РЫВОК' : drafting ? 'В СТРУЕ' : 'КМ/Ч';
+  if (hud['speed-caption'].textContent !== caption) hud['speed-caption'].textContent = caption;
+  hud['hud-speed'].classList.toggle('boost', boosting);
+  hud['hud-speed'].classList.toggle('drafting', drafting);
   const position = sectionPosition(race.z);
   const section = roadSection(race.course, race.z);
   const approachingFork = position >= EXIT_START - 175 && position < EXIT_CHOICE;
-  hud['route-detail'].hidden = !approachingFork;
-  if (position >= 165 && position < 385) hud.route.textContent = 'СУЖЕНИЕ · 2 ПОЛОСЫ';
+  const narrowingWarning = Math.max(35, NARROW_ENTRY - Math.max(130, race.v * TRACK_UNITS_PER_METRE * 2.2));
+  const approachingNarrow = position >= narrowingWarning && position < NARROW_ENTRY + 180;
+  hud['route-detail'].hidden = !(approachingFork || approachingNarrow);
+  if (approachingNarrow) {
+    const distance = Math.max(0, Math.round((NARROW_ENTRY - position) / TRACK_UNITS_PER_METRE / 10) * 10);
+    hud.route.textContent = distance > 0 ? `СУЖЕНИЕ · ${distance} М` : 'СУЖЕНИЕ · 2 ПОЛОСЫ';
+    hud['route-detail'].textContent = section.side > 0 ? 'ДЕРЖИСЬ ЛЕВЕЕ' : 'ДЕРЖИСЬ ПРАВЕЕ';
+  }
   else if (approachingFork) {
     hud.route.textContent = section.side > 0 ? 'СЪЕЗД ›' : '‹ СЪЕЗД';
     hud['route-detail'].textContent = 'СЪЕЗД СВОБОДНЕЕ';
@@ -2038,12 +2201,26 @@ function updateHud() {
     hud.multiplier.ariaLabel = `Множитель ${race.multiplier}`;
   }
   updateRewardHud(mode === 'running' && !race.damageFor ? race.rewards[0] : undefined);
+  const draftTip = drafting && race.boosts === 0;
+  const showTip = mode === 'running' && race.countdown <= 0 && race.noticeFor <= 0
+    && (race.elapsed < 8 || draftTip) && !race.damageFor && !race.rewards.length;
+  hud['driving-tip'].hidden = !showTip;
+  if (showTip) {
+    const touch = window.matchMedia?.('(pointer: coarse)').matches;
+    const tip = draftTip
+      ? race.draftCharge >= 1 ? 'РЫВОК ГОТОВ · СМЕСТИСЬ ИЗ СТРУИ' : 'НАБИРАЕМ СТРУЮ · ДЕРЖИСЬ ЗА МАШИНОЙ'
+      : touch ? 'Удерживай «Газ» · ◀ ▶ — руль · отпусти газ для торможения'
+        : '↑ / W — газ · ← → / A D — руль · отпусти газ для торможения';
+    if (hud['driving-tip'].textContent !== tip) hud['driving-tip'].textContent = tip;
+  }
 }
 
 function placeHudPanels() {
   hud.hud.style.perspective = `${HUD_VIEW_DISTANCE * 100}cqw`;
+  const compact = hud.hud.clientWidth <= 720;
   const panels = [
-    ['hud-health', .122, .103], ['hud-nav', .50, .087], ['hud-speed', .878, .103],
+    ['hud-health', compact ? .155 : .122, .103], ['hud-nav', .50, .087],
+    ['hud-speed', compact ? .845 : .878, .103],
     ['hud-challenge', .18, .915], ['hud-score', .825, .915],
   ];
   for (const [id, x, y] of panels) {
@@ -2078,11 +2255,13 @@ function updateRewardHud(reward) {
     hud.reward.hidden = !reward;
     if (!reward) return;
 
-    hud.reward.className = `reward reward-${reward.kind}`;
+    hud.reward.className = `reward reward-${reward.kind}${reward.milestone ? ' reward-milestone' : ''}`;
     hud['reward-title'].textContent = reward.phrase;
     hud['reward-points'].textContent = `+${pointsFormat.format(reward.points)}`;
-    hud['reward-bonus'].hidden = reward.bonus === 0;
-    hud['reward-bonus'].textContent = reward.bonus ? `МНОЖИТЕЛЬ ×${reward.previousMultiplier} → ×${reward.multiplier}` : '';
+    const bonus = [reward.bonus ? `×${reward.previousMultiplier} → ×${reward.multiplier}` : '',
+      reward.streak >= 3 ? `ЧИСТАЯ СЕРИЯ · ${reward.streak}` : ''].filter(Boolean).join(' · ');
+    hud['reward-bonus'].hidden = !bonus;
+    hud['reward-bonus'].textContent = bonus;
     if (!reducedMotion?.matches) {
       rewardAnimation = hud.reward.animate?.([
         { opacity: reward.kind === 'close' ? .38 : .62 },
@@ -2131,10 +2310,35 @@ function initAudio() {
     wind.start();
     const music = typeof SynthwaveScore === 'function' ? new SynthwaveScore(context) : null;
     if (race) music?.reset(race.seed);
-    audio = { context, motor, motorBody, gain, filter, windFilter, windGain, effects, music,
+    audio = { context, motor, motorBody, gain, filter, windFilter, windGain, effects, music, noise: wind.buffer,
       engine: { gear: 0, speed: race?.v ?? 0, time: context.currentTime, acceleration: 0, shiftUntil: 0 } };
   }
   if (!['running', 'closed'].includes(audio.context.state)) audio.context.resume().catch(() => {});
+}
+
+function playBoostSound() {
+  if (!audio || muted || audio.context.state !== 'running' || !audio.noise) return;
+  const { context, effects, noise } = audio;
+  const time = context.currentTime;
+  const source = context.createBufferSource();
+  const filter = context.createBiquadFilter();
+  const envelope = context.createGain();
+  source.buffer = noise;
+  filter.type = 'bandpass';
+  filter.Q.value = .9;
+  filter.frequency.setValueAtTime(260, time);
+  filter.frequency.exponentialRampToValueAtTime(1600, time + .34);
+  envelope.gain.setValueAtTime(.0001, time);
+  envelope.gain.linearRampToValueAtTime(.085, time + .05);
+  envelope.gain.exponentialRampToValueAtTime(.0001, time + .42);
+  source.connect(filter).connect(envelope).connect(effects);
+  source.start(time);
+  source.stop(time + .46);
+  source.onended = () => {
+    source.disconnect();
+    filter.disconnect();
+    envelope.disconnect();
+  };
 }
 
 function playOvertakeSound(kind) {
@@ -2226,6 +2430,11 @@ window.addEventListener('keyup', (event) => {
   if (![...heldCodes].some((code) => keymap[code] === key)) keys.delete(key);
 });
 window.addEventListener('blur', () => {
+  clearControls();
+  if (mode === 'running') setMode('paused');
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) return;
   clearControls();
   if (mode === 'running') setMode('paused');
 });

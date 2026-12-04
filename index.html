@@ -9,6 +9,7 @@
   <!-- Soundtrack is on hold. Re-enable this script to bring it back.
   <script src="music.js?v=darkwave-minor-5" defer></script>
   -->
+  <script src="scenery.js" defer></script>
   <script src="race.js" defer></script>
 </head>
 <body>
@@ -34,10 +35,11 @@
             <small class="route-detail" id="route-detail" hidden></small>
           </div>
           <div class="hud-panel readout speed" id="hud-speed">
-            <span>КМ/Ч</span><b id="speed">000</b>
+            <span id="speed-caption">КМ/Ч</span><b id="speed">000</b>
             <div class="velocity" aria-hidden="true"><i id="velocity"></i></div>
           </div>
           <div class="message" id="message" role="status"></div>
+          <div class="driving-tip" id="driving-tip" hidden></div>
           <div class="reward" id="reward" role="status" aria-atomic="true" hidden>
             <span id="reward-title"></span>
             <b id="reward-points"></b>
