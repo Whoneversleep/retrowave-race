@@ -40,13 +40,15 @@
           </div>
           <div class="message" id="message" role="status"></div>
           <div class="driving-tip" id="driving-tip" hidden></div>
+          <div class="hud-panel scoreboard" id="hud-score" aria-label="Очки за заезд">
+            <span>ОЧКИ ЗАЕЗДА</span>
+            <div class="score-value"><b id="score">0</b><strong id="multiplier" aria-label="Множитель 1">×1</strong></div>
+            <small id="score-series">0/3 ЧИСТЫХ → ×2</small>
+          </div>
           <div class="reward" id="reward" role="status" aria-atomic="true" hidden>
             <span id="reward-title"></span>
             <b id="reward-points"></b>
             <span id="reward-bonus" hidden></span>
-          </div>
-          <div class="hud-panel scoreboard" id="hud-score">
-            <span>СЧЁТ</span><div><b id="score">0</b><strong id="multiplier" aria-label="Множитель 1">×1</strong></div>
           </div>
           <div class="hud-panel challenge-hud" id="hud-challenge" hidden>
             <label for="challenge-progress" id="challenge-label">ДО РАЗВИЛКИ</label><span id="challenge-percent">0%</span>
@@ -56,8 +58,12 @@
       </div>
       <div class="overlay" id="overlay">
         <div class="intro">
-          <p id="eyebrow" hidden></p>
-          <h1 id="title" tabindex="-1">Последний<br>свет</h1>
+          <div class="home-heading">
+            <p class="home-kicker">НОЧНОЕ ШОССЕ <span aria-hidden="true">/ 01</span></p>
+            <p id="eyebrow" hidden></p>
+            <h1 id="title" tabindex="-1">Последний<br>свет</h1>
+            <p class="home-caption">Твой ритм. Твоя траектория.</p>
+          </div>
           <p id="description" hidden></p>
           <dl class="result-stats" id="result-stats" hidden>
             <div><dt>Счёт</dt><dd id="result-score"></dd></div>
@@ -67,11 +73,13 @@
           <p id="result-mastery" class="result-mastery" hidden></p>
           <p id="result-progress" class="result-progress" hidden></p>
           <div class="overlay-actions">
+            <p class="home-mode">СВОБОДНЫЙ ЗАЕЗД <span>БЕЗ ТАЙМЕРА</span></p>
             <button class="primary" id="play" type="button">В путь</button>
-            <button class="secondary" id="challenge" type="button" aria-haspopup="dialog">Режимы</button>
-            <button class="secondary" id="garage" type="button" aria-haspopup="dialog">Гараж</button>
+            <button class="secondary" id="challenge" type="button" aria-haspopup="dialog"><span>Режимы</span><small>Другой маршрут</small></button>
+            <button class="secondary" id="garage" type="button" aria-haspopup="dialog"><span>Гараж</span><small>Твоя машина</small></button>
             <button class="secondary" id="menu" type="button" hidden>В меню</button>
             <button class="secondary" id="resume" type="button" hidden></button>
+            <p class="home-controls"><span class="keyboard-guide">← → Руль · ↑ Газ</span><span class="touch-guide">Удерживай газ и кнопки руля</span><small>Отпусти газ, чтобы тормозить</small></p>
           </div>
           <button class="secondary goal-save" id="goal-save" type="button" aria-pressed="false" hidden></button>
         </div>
@@ -79,13 +87,14 @@
     </section>
     <footer class="keys" aria-label="Управление">
       <span><kbd>←</kbd> <kbd>→</kbd> Руль</span>
-      <span><kbd>↑</kbd> Газ · отпусти для торможения</span>
+      <span id="keys-pedal"><kbd>↑</kbd> Газ · отпусти для торможения</span>
       <span><kbd>Esc</kbd> Пауза</span>
     </footer>
     <div class="touch" aria-label="Сенсорное управление">
       <button type="button" data-key="left" aria-label="Влево">◀</button>
       <button type="button" data-key="right" aria-label="Вправо">▶</button>
-      <button type="button" data-key="gas" aria-label="Газ. Отпусти для торможения">Газ</button>
+      <button id="touch-gas" type="button" data-key="gas" aria-label="Газ. Отпусти для торможения">Газ</button>
+      <button id="touch-brake" type="button" data-key="brake" aria-label="Тормоз" hidden>Тормоз</button>
     </div>
     <aside class="playtest-report" id="playtest-report" hidden aria-label="Отчёт плейтеста">
       <pre id="playtest-stats"></pre>

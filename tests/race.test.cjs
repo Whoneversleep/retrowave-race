@@ -149,7 +149,7 @@ test('complete cargo transfer and cancellation retain the boxes already loaded',
   `);
   assert.equal(game.run('race.cargo.phase'), 'done');
   assert.equal(game.run('mode'), 'finished');
-  assert.equal(game.storage.has('last-light-progress-v1'), false);
+  assert.equal(game.storage.has('last-light-progress-v2'), false);
 });
 
 test('ending a run stores results and a new game restores records and garage', () => {
@@ -172,7 +172,7 @@ test('a cargo overtake leaves ordinary scores and personal records untouched', (
   game.run(`start(EVENTS.cargo); scoreOvertake(2);`);
   assert.equal(game.run('race.score'), 0);
   assert.equal(game.run('race.passes'), 0);
-  assert.equal(game.storage.has('last-light-progress-v1'), false);
+  assert.equal(game.storage.has('last-light-progress-v2'), false);
 });
 
 test('both fork choices stay on their selected road and generate a matching next section', () => {
@@ -355,17 +355,126 @@ test('a short steering press is responsive at low speed in both vehicles', () =>
   }
 });
 
-test('high speed steering keeps its original trajectory', () => {
-  for (const [speed, expected] of [[150, 3.10161036850994], [240, 2.8233265135672623]]) {
+test('high speed corrections stay usable without instantaneous lateral motion', () => {
+  const displacements = [];
+  for (const speed of [150, 240]) {
     const game = createGame();
-    const displacement = game.run(`
+    const result = game.run(`
       start(); race.countdown = 0; race.traffic = []; race.nextTrafficAt = Infinity;
       race.v = ${speed} / 3.6; keys.add('gas'); keys.add('right');
-      for (let i = 0; i < 18; i++) update(STEP);
-      race.x;
+      update(STEP);
+      const initial = race.lateral;
+      for (let i = 1; i < 18; i++) update(STEP);
+      [initial, race.x, race.lateral, race.yaw];
     `);
-    assert.ok(Math.abs(displacement - expected) < 1e-8);
+    const [initial, displacement, lateral, yaw] = result;
+    // За 150 мс достаточно смещения для коррекции, но не прыжка через полосу.
+    assert.ok(displacement > 2 && displacement < 3.5, `${speed}: ${displacement}`);
+    assert.ok(initial > 0 && initial < 3 && lateral > initial * 5);
+    assert.ok(yaw > 0 && yaw < .2);
+    displacements.push(displacement);
   }
+  assert.ok(displacements[1] < displacements[0], 'на высокой скорости руль не становится резче');
+});
+
+test('cargo keeps its previous steering trajectory', () => {
+  const game = createGame();
+  const displacement = game.run(`
+    start(EVENTS.cargo); race.countdown = 0; race.traffic = []; race.nextTrafficAt = Infinity;
+    race.v = 150 / 3.6; keys.add('gas'); keys.add('right');
+    for (let i = 0; i < 18; i++) update(STEP);
+    race.x;
+  `);
+  assert.ok(Math.abs(displacement - 3.10161036850994) < 1e-8);
+});
+
+test('countersteering preserves inertia then arrests a high speed slide', () => {
+  const game = createGame();
+  const result = game.run(`
+    start(); race.countdown = 0; race.traffic = []; race.nextTrafficAt = Infinity;
+    race.v = 65; keys.add('gas'); keys.add('right');
+    for (let i = 0; i < 30; i++) update(STEP);
+    const before = race.lateral;
+    keys.delete('right'); keys.add('left'); update(STEP);
+    const immediately = race.lateral;
+    let crossing = 0, peakSlip = 0;
+    for (let i = 0; i < 60; i++) {
+      update(STEP); peakSlip = Math.max(peakSlip, race.slip);
+      if (!crossing && race.lateral < 0) crossing = (i + 2) * STEP;
+    }
+    [before, immediately, crossing, peakSlip, race.yaw, race.offroad];
+  `);
+  const [before, immediately, crossing, slip, yaw, offroad] = result;
+  assert.ok(before > 40 && immediately > 0 && immediately < before);
+  assert.ok(crossing > .15 && crossing < .45, `погашение заноса: ${crossing} с`);
+  assert.ok(slip > .2 && slip < .7);
+  assert.ok(yaw < 0);
+  assert.equal(offroad, false);
+});
+
+test('letting go of steering settles lateral speed and yaw without oscillation', () => {
+  const game = createGame();
+  const result = game.run(`
+    race = newRace(); race.v = 65;
+    for (let i = 0; i < 30; i++) updateSportsHandling(STEP, 1, 0, 1, .8, 1);
+    const moving = race.lateral;
+    updateSportsHandling(STEP, 0, 0, 1, .8, 1);
+    const immediate = race.lateral;
+    for (let i = 0; i < 240; i++) updateSportsHandling(STEP, 0, 0, 1, .8, 1);
+    [moving, immediate, race.lateral, race.yaw, race.slip];
+  `);
+  assert.ok(result[1] > 0 && result[1] < result[0]);
+  assert.ok(Math.abs(result[2]) < .01 && Math.abs(result[3]) < .001 && result[4] < .001);
+});
+
+test('shoulder grip limits lateral force and makes sliding more visible', () => {
+  const results = [1, .52].map(grip => {
+    const game = createGame();
+    return game.run(`
+      race = newRace(); race.v = 65;
+      for (let i = 0; i < 12; i++) updateSportsHandling(STEP, 1, 0, ${grip}, .8, 1);
+      [race.lateral, race.slip];
+    `);
+  });
+  assert.ok(results[1][0] < results[0][0] * .65);
+  assert.ok(results[1][1] > results[0][1]);
+});
+
+test('throttle and lift-off transfer weight and suspension pitch in opposite directions', () => {
+  const game = createGame();
+  const result = game.run(`
+    start(); race.countdown = 0; race.traffic = []; race.nextTrafficAt = Infinity;
+    keys.add('gas'); update(STEP); const firstAcceleration = race.acceleration;
+    for (let i = 1; i < 120; i++) update(STEP);
+    const accelerating = [race.weightTransfer.longitudinal, race.suspension.pitch];
+    keys.clear();
+    for (let i = 0; i < 60; i++) update(STEP);
+    [firstAcceleration, ...accelerating, race.weightTransfer.longitudinal, race.suspension.pitch];
+  `);
+  assert.ok(result[0] > 0 && result[0] < 5, 'тяга набирается, а не включается ступенью');
+  assert.ok(result[1] > .4 && result[2] > .03);
+  assert.ok(result[3] < -.5 && result[4] < -.03);
+});
+
+test('sports acceleration, stopping and restart remain within a controllable envelope', () => {
+  const game = createGame();
+  const result = game.run(`
+    start(); race.countdown = 0; race.traffic = []; race.nextTrafficAt = Infinity;
+    keys.add('gas'); let accelerationTime = 0;
+    while (race.v < CRUISE_LIMIT && accelerationTime < 7) { update(STEP); accelerationTime += STEP; }
+    const topSpeed = race.v;
+    race.v = 250 / 3.6; keys.clear(); let stopTime = 0;
+    while (race.v > 0 && stopTime < 4) { update(STEP); stopTime += STEP; }
+    race.lateral = 5; race.yawRate = .3;
+    for (let i = 0; i < 120; i++) update(STEP);
+    const stopped = [race.v, race.lateral, race.yawRate];
+    start(); [accelerationTime, stopTime, topSpeed, ...stopped,
+      race.acceleration, race.yawRate, race.weightTransfer.longitudinal, race.weightTransfer.lateral];
+  `);
+  assert.ok(result[0] > 4 && result[0] < 5);
+  assert.ok(result[1] > 1.7 && result[1] < 2);
+  assert.equal(result[2], 300 / 3.6);
+  assert.ok(Array.from(result).slice(3).every(value => value === 0));
 });
 
 test('cargo approach distinguishes rolling closer from the braking window', () => {
@@ -387,7 +496,7 @@ test('draft readiness is explained without adding a new control', () => {
   assert.equal(game.elements.get('driving-tip').hidden, true);
 });
 
-test('safe overtakes celebrate their series without changing score or multiplier', () => {
+test('safe overtakes raise the multiplier after each three clean passes', () => {
   const game = createGame();
   const result = game.run(`
     start(); race.countdown = 0;
@@ -397,9 +506,9 @@ test('safe overtakes celebrate their series without changing score or multiplier
     race.streak = 0;
     [race.score, race.multiplier, third.streak, third.milestone, third.remaining];
   `);
-  assert.deepEqual(Array.from(result), [300, 1, 3, true, 1.25]);
+  assert.deepEqual(Array.from(result), [3, 2, 3, true, 1.25]);
   assert.equal(game.elements.get('reward-bonus').hidden, false);
-  assert.match(game.elements.get('reward-bonus').textContent, /ЧИСТАЯ СЕРИЯ · 3/);
+  assert.equal(game.elements.get('reward-bonus').textContent, '×1 → ×2 · СЕРИЯ 3');
   assert.match(game.elements.get('reward').className, /reward-milestone/);
 });
 
@@ -431,6 +540,181 @@ test('draft tip yields to pause, damage, notices and overtake rewards', () => {
     game.run(`start(); race.countdown = 0; race.elapsed = 12; race.drafting = true; race.draftCharge = 1; ${state}; updateHud();`);
     assert.equal(game.elements.get('driving-tip').hidden, true, state);
   }
+});
+
+test('new score tiers are small, use the current multiplier and cap at five', () => {
+  const game = createGame();
+  const first = game.run(`
+    start(); scoreOvertake(40); scoreOvertake(12); scoreOvertake(3);
+    [race.score, race.multiplier, ...race.rewards.map(r => r.points)];
+  `);
+  assert.deepEqual(Array.from(first), [6, 2, 1, 2, 3]);
+  game.run('for (let i = 0; i < 30; i++) scoreOvertake(40); updateHud();');
+  assert.equal(game.run('race.multiplier'), 5);
+  assert.match(game.elements.get('score-series').textContent, /МАКС. ×5/);
+  assert.equal(game.run('race.rewards.at(-1).points'), 5);
+});
+
+test('contact or brush resets multiplier but never removes banked points', () => {
+  for (const contact of [
+    'brushTraffic({ x: 12 }, 12, 0)',
+    'resolveContact({ z: 0, x: 12, v: 22, lane: 0 }, { axis: [1, 0], start: 20, end: 19.9, radius: 20 }, 12, 30)',
+  ]) {
+    const game = createGame();
+    const result = game.run(`
+      start(); race.v = 60; for (let i = 0; i < 6; i++) scoreOvertake(40);
+      const banked = race.score; ${contact};
+      [race.score === banked, race.multiplier, race.streak, race.rewards.length];
+    `);
+    assert.deepEqual(Array.from(result), [true, 1, 0, 0]);
+  }
+});
+
+test('legacy points stay archived while distance, streak and garage survive the new scale', () => {
+  const legacy = JSON.stringify({ bestScore: 18000, bestDistance: 3600, bestStreak: 14,
+    previous: { score: 9000, passes: 9, distance: 2000, streak: 7 } });
+  const game = createGame({ 'last-light-progress-v1': legacy,
+    'last-light-profile-v1': JSON.stringify({ paint: 'midnight', spoiler: true, mastery: ['overtake'] }) });
+  assert.equal(game.run('progress.bestScore'), 0);
+  assert.equal(game.run('progress.previous'), null);
+  assert.equal(game.run('progress.bestDistance'), 3600);
+  assert.equal(game.run('progress.bestStreak'), 14);
+  game.run('start(); scoreOvertake(40); setMode("lost");');
+  assert.equal(game.storage.get('last-light-progress-v1'), legacy);
+  const returned = createGame(Object.fromEntries(game.storage));
+  assert.equal(returned.run('progress.bestScore'), 1);
+  assert.equal(returned.run('progress.bestDistance'), 3600);
+  assert.equal(returned.run('progress.bestStreak'), 14);
+  assert.equal(returned.run('profile.paint'), 'midnight');
+  assert.equal(returned.run('profile.spoiler'), true);
+});
+
+test('drift marks follow both rear wheel centres when the car rotates', () => {
+  const game = createGame();
+  const marks = game.run(`
+    race = newRace(EVENTS.drift); race.z = 200; race.x = 0; race.v = 35;
+    race.yaw = Math.PI / 2; race.slip = .8; updateMarks(STEP);
+    race.marks.map(({x, z}) => [x, z]);
+  `);
+  assert.ok(Math.abs(marks[0][0] - marks[1][0]) < .001);
+  assert.ok(marks[0][0] < -20);
+  assert.ok(Math.abs(marks[0][1] - marks[1][1]) > 10);
+});
+
+test('excessive drift angle triggers a spin, slows the car and returns control', () => {
+  const game = createGame();
+  const result = game.run(`
+    start(EVENTS.drift); race.countdown = 0; race.v = 35; race.yaw = 1.24;
+    keys.add('right'); for (let i = 0; i < 30 && !race.driftSpin; i++) update(STEP);
+    const triggered = Boolean(race.driftSpin), initial = race.v;
+    keys.clear(); for (let i = 0; i < 45; i++) update(STEP);
+    const halfwayYaw = race.yaw, slowed = race.v;
+    for (let i = 0; i < 150 && race.driftSpin; i++) update(STEP);
+    [triggered, initial, halfwayYaw, slowed, race.yaw, Boolean(race.driftSpin)];
+  `);
+  assert.equal(result[0], true);
+  assert.ok(result[2] > 1.5 && result[3] < result[1]);
+  assert.equal(result[5], false);
+  assert.equal(result[4], 0);
+});
+
+test('drift angle produces stronger lateral motion in either direction', () => {
+  const game = createGame();
+  const values = game.run(`
+    const driftLateral = angle => {
+      race = newRace(EVENTS.drift); race.v = 35; race.yaw = angle;
+      for (let i = 0; i < 120; i++) updateDriftHandling(STEP, 0, 0, 1, 1);
+      return race.lateral;
+    };
+    [driftLateral(.15), driftLateral(.7), driftLateral(-.7)];
+  `);
+  assert.ok(values[1] > values[0] * 2 && values[1] > 15);
+  assert.ok(values[2] < -15);
+});
+
+test('drift self-turn is stronger and nonlinear in either direction', () => {
+  const game = createGame();
+  const rates = game.run(`
+    const rateAt = angle => {
+      race = newRace(EVENTS.drift); race.v = 35; race.yaw = angle; race.elapsed = 0;
+      updateDriftHandling(STEP, 0, 0, 1, 1);
+      return race.yawRate / (1 - Math.exp(-11 * STEP));
+    };
+    [rateAt(.3), rateAt(.6), rateAt(-.6)];
+  `);
+  const previous = angle => angle * .22 * (1 - angle / 1.25);
+  assert.ok(rates[0] > previous(.3) * 2);
+  assert.ok(rates[1] > previous(.6) * 2);
+  assert.ok(rates[1] < rates[0] * 2, 'усиление зависит от угла нелинейно');
+  assert.ok(Math.abs(rates[1] + rates[2]) < 1e-9);
+});
+
+test('drift transitions carry angular momentum and gently turn into the slide', () => {
+  const game = createGame();
+  const result = game.run(`
+    start(EVENTS.drift); race.v = 35; race.yaw = .35; race.yawRate = 0;
+    for (let i = 0; i < 30; i++) updateDriftHandling(STEP, 0, 0, 1, 1);
+    const selfTurned = race.yaw;
+    for (let i = 0; i < 30; i++) updateDriftHandling(STEP, 1, 0, 1, 1);
+    const before = race.yaw;
+    updateDriftHandling(STEP, -1, 0, 1, 1);
+    const first = race.yaw;
+    for (let i = 0; i < 45; i++) updateDriftHandling(STEP, -1, 0, 1, 1);
+    [selfTurned, before, first, race.yaw];
+  `);
+  assert.ok(result[0] > .35 && result[0] < .42);
+  assert.ok(result[2] > result[1], 'вращение не должно меняться мгновенно');
+  assert.ok(result[3] < result[2], 'обратный руль должен начать перекладку');
+});
+
+test('drift retains its angle on throttle, straightens under braking and moves according to yaw', () => {
+  const game = createGame();
+  const result = game.run(`
+    start(EVENTS.drift); race.countdown = 0; race.v = 35;
+    keys.add('right'); for (let i = 0; i < 45; i++) update(STEP);
+    keys.delete('right'); const angle = race.yaw;
+    for (let i = 0; i < 45; i++) update(STEP);
+    const retained = race.yaw, lateral = race.lateral;
+    keys.add('brake'); for (let i = 0; i < 45; i++) update(STEP);
+    [angle, retained, lateral, race.yaw];
+  `);
+  assert.ok(result[0] > .4);
+  assert.ok(result[1] > result[0] * .9, `угол под газом: ${result[0]} → ${result[1]}`);
+  assert.ok(result[2] > 0, `боковая скорость: ${result[2]}`);
+  assert.ok(result[3] < result[1] * .6, `угол при торможении: ${result[1]} → ${result[3]}`);
+});
+
+test('drift accelerates automatically, brakes, and reverses its angle with inertia', () => {
+  const game = createGame();
+  const result = game.run(`
+    start(EVENTS.drift); race.countdown = 0;
+    for (let i = 0; i < 180; i++) update(STEP);
+    const accelerated = race.v;
+    keys.add('right'); for (let i = 0; i < 35; i++) update(STEP);
+    const right = race.driftAngle;
+    keys.delete('right'); keys.add('left'); update(STEP);
+    const transition = race.driftAngle;
+    for (let i = 0; i < 65; i++) update(STEP);
+    const left = race.driftAngle;
+    keys.add('brake'); const beforeBrake = race.v;
+    for (let i = 0; i < 25; i++) update(STEP);
+    [accelerated, right, transition, left, beforeBrake, race.v, race.traffic.length];
+  `);
+  assert.ok(result[0] > 10 && result[1] > .2 && result[2] > 0 && result[3] < -.2, `состояние: ${result}`);
+  assert.ok(result[5] < result[4]);
+  assert.equal(result[6], 0);
+});
+
+test('drift extends its track, pauses and retains the selected mode', () => {
+  const game = createGame();
+  game.run(`start(EVENTS.drift); race.countdown = 0; race.z = SECTION_LENGTH * 3; update(STEP);`);
+  assert.ok(game.run('race.course.length') >= 5);
+  assert.equal(game.run('race.course.every(section => section.drift && section.choice === 0)'), true);
+  game.run(`keys.add('brake'); togglePause();`);
+  assert.equal(game.run('keys.size'), 0);
+  assert.equal(game.run('returnEvent() === EVENTS.drift'), true);
+  game.run(`togglePause(); start(race.event, true);`);
+  assert.equal(game.run('race.kind'), 'drift');
 });
 
 test('malformed saves fall back to usable defaults', () => {

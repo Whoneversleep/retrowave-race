@@ -5,7 +5,7 @@ const ctx = byId('race').getContext('2d');
 const hud = Object.fromEntries(['hud', 'hud-dome', 'durability', 'health-lamps', 'speed', 'velocity',
   'route', 'message', 'score', 'multiplier', 'reward', 'reward-title', 'reward-points', 'reward-bonus',
   'hud-challenge', 'challenge-label', 'challenge-percent', 'challenge-progress', 'route-detail', 'driving-tip',
-  'hud-speed', 'speed-caption']
+  'hud-speed', 'speed-caption', 'score-series']
   .map((id) => [id, byId(id)]));
 const overlay = byId('overlay');
 const gameScreen = byId('game-screen');
@@ -33,7 +33,9 @@ const exitPlaytest = playtest === 'exit-repeat' || playtest === 'exit-heading';
 const testResults = Object.hasOwn(PLAYTEST_LABELS, playtest)
   ? { finished: 0, repeats: 0, returns: 0, attempts: [] }
   : null;
-const PROGRESS_KEY = 'last-light-progress-v1';
+const LEGACY_PROGRESS_KEY = 'last-light-progress-v1';
+const PROGRESS_KEY = 'last-light-progress-v2';
+const MAX_MULTIPLIER = 5;
 const PROFILE_KEY = 'last-light-profile-v1';
 const MUSIC_KEY = 'last-light-music-muted';
 const ENGINE_GEARS = [12, 25, 39, 54, 70, 300 / 3.6];
@@ -93,6 +95,7 @@ const MASTERY = {
   exit: 'Свернуть на боковую дорогу',
 };
 const EVENTS = {
+  drift: { title: 'Дрифт', goal: 'Автоматический газ · ← → / A D — руль · ↓ / S — тормоз. Перекладывай машину из поворота в поворот.', finish: Infinity },
   cargo: { title: 'Грузовой рейс', goal: 'Сверни к базе, остановись в отмеченной зоне и загрузи 6 ящиков. Затем доставь их на следующую базу.', finish: Infinity },
   challenge: { title: 'До развилки', goal: 'Доберись до первой развилки с прочностью 3/3.', finish: EXIT_CHOICE, intact: true },
   passes: { title: 'Пять обгонов', goal: 'Сделай пять чистых обгонов до первой развилки.', finish: EXIT_CHOICE, passes: 5 },
@@ -108,9 +111,9 @@ const dateKey = (date) => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test
 const HUD_RADIUS = 1.55;
 const HUD_VIEW_DISTANCE = 1.18;
 const OVERTAKES = [
-  { gap: 8, kind: 'close', points: 300, bonus: 2, duration: 1.15 },
-  { gap: 22, kind: 'near', points: 200, bonus: 1, duration: .90, phrase: 'ТЕСНЫЙ ОБГОН' },
-  { gap: Infinity, kind: 'normal', points: 100, bonus: 0, duration: .68, phrase: 'ОБГОН' },
+  { gap: 8, kind: 'close', points: 3, duration: 1.15 },
+  { gap: 22, kind: 'near', points: 2, duration: .90, phrase: 'ТЕСНЫЙ ОБГОН' },
+  { gap: Infinity, kind: 'normal', points: 1, duration: .85, phrase: 'ОБГОН' },
 ];
 const CLOSE_PHRASES = [
   'Чисто.', 'Мимо зеркала.', 'В миллиметре.', 'Без суеты.', 'На острие.',
@@ -197,7 +200,7 @@ function updateGoalAction() {
 }
 
 function returnEvent() {
-  return profile.lastMode === 'cargo' ? EVENTS.cargo : null;
+  return ['cargo', 'drift'].includes(profile.lastMode) ? EVENTS[profile.lastMode] : null;
 }
 
 function updateReturnAction() {
@@ -230,7 +233,14 @@ function loadProgress() {
     return { ...stored, bestDistance: Number.isFinite(stored.bestDistance) ? Math.max(0, stored.bestDistance) : 0,
       bestStreak: Number.isSafeInteger(stored.bestStreak) ? Math.max(0, stored.bestStreak) : 0 };
   }
-  return null;
+  // Старый счёт несопоставим с новой формулой. Архив не перезаписываем;
+  // дистанцию и серию переносим без пересчёта, новое сравнение начинаем с нуля.
+  const legacy = readSave(LEGACY_PROGRESS_KEY);
+  return {
+    bestScore: 0, previous: null,
+    bestDistance: Number.isFinite(legacy?.bestDistance) ? Math.max(0, legacy.bestDistance) : 0,
+    bestStreak: Number.isSafeInteger(legacy?.bestStreak) ? Math.max(0, legacy.bestStreak) : 0,
+  };
 }
 
 function saveProgress(result) {
@@ -304,7 +314,7 @@ function offerMode(list, event) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'primary';
-  button.textContent = 'Начать рейс';
+  button.textContent = event === EVENTS.drift ? 'Начать дрифт' : 'Начать рейс';
   button.addEventListener('click', () => {
     modePicker.close();
     initAudio();
@@ -366,6 +376,7 @@ function showModes() {
   const modes = byId('mode-list');
   modes.replaceChildren();
   offerMode(modes, EVENTS.cargo);
+  offerMode(modes, EVENTS.drift);
   renderVehiclePreview(byId('cargo-preview'), 'delivery', 3.35, { model: 'kei', cargo: 6 });
   modePicker.showModal();
 }
@@ -418,6 +429,10 @@ function makeSection(index, entry, seed, scenic = false) {
     rise: mix(38, 75, random(46 + index * 22)) };
 }
 
+function makeDriftSection(index) {
+  return { ...makeSection(index, 0, 23 + index * 22), drift: true, choice: 0, bend: 210, twist: index % 2 ? 100 : -100, rise: 0 };
+}
+
 function roadSection(course, z) {
   return course[Math.max(0, Math.floor(z / SECTION_LENGTH))] ?? course.at(-1);
 }
@@ -438,6 +453,7 @@ function sectionCenter(section, position, branch) {
 }
 
 function nextSection(index, section, branch) {
+  if (section.drift) return makeDriftSection(index + 1);
   return makeSection(index + 1, sectionCenter(section, SECTION_LENGTH, branch), section.seed + (branch ? 37 : 22), Boolean(branch));
 }
 
@@ -503,7 +519,8 @@ function random(seed) {
 function newRace(event = null) {
   const seed = event?.seed ?? 0;
   const from = event?.from ?? 0;
-  const course = [makeSection(0, 0, 23 + seed), makeSection(1, 0, 45 + seed)];
+  const course = event === EVENTS.drift ? [makeDriftSection(0), makeDriftSection(1)]
+    : [makeSection(0, 0, 23 + seed), makeSection(1, 0, 45 + seed)];
   const training = from > 0;
   const carZ = training ? from + (event.trafficGap ?? 65) : 157;
   const lane = training ? 1 : -1;
@@ -512,14 +529,16 @@ function newRace(event = null) {
     model: 'hatch', paint: 'amber', changeAt: event?.merge ? .25 : Infinity,
   }];
   return {
-    kind: event === EVENTS.cargo ? 'cargo' : event ? 'challenge' : 'endless', event, seed, practiceMerge: false, narrowClean: false,
+    kind: event === EVENTS.drift ? 'drift' : event === EVENTS.cargo ? 'cargo' : event ? 'challenge' : 'endless', event, seed, practiceMerge: false, narrowClean: false,
     cargo: event === EVENTS.cargo ? { phase: 'pickup', boxes: 0, transfer: 0, active: false,
       shutters: {}, depotIndex: null, opening: false, finishing: false } : null,
     z: from, x: 0, v: training ? 20 : 0, lateral: 0, yaw: 0, slip: 0, elapsed: 0, countdown: 2.5,
     heldSteer: 0, steerTime: 0, steerMemory: 0, reversalSlip: 0, cameraZoom: 0, cameraOffset: 0,
+    acceleration: 0, lateralAcceleration: 0, yawRate: 0,
+    weightTransfer: { longitudinal: 0, lateral: 0 },
     suspension: { roll: 0, pitch: 0, heave: 0, rollVelocity: 0, pitchVelocity: 0, heaveVelocity: 0 }, sparks: [],
     marks: [], markTimer: 0, draftCharge: 0, drafting: false, boost: 0, boosts: 0,
-    nextTraffic: 0, nextTrafficAt: 115, course, traffic,
+    nextTraffic: 0, nextTrafficAt: 115, course, traffic: event === EVENTS.drift ? [] : traffic,
     notice: '', noticeFor: 0,
     hit: 0, damageFor: 0, hitsLeft: MAX_HITS, offroad: false, braking: false,
     passes: 0, closePasses: 0, streak: 0, bestStreak: 0, score: 0, multiplier: 1, rewards: [],
@@ -571,8 +590,12 @@ function setMode(nextMode) {
   gameScreen.classList.toggle('summary-choice', finished && !menuButton.hidden);
   overlay.hidden = nextMode === 'running';
   hud.hud.hidden = nextMode === 'intro' || showSummary;
-  hud['hud-challenge'].hidden = nextMode === 'intro' || !race.event;
-  byId('hud-score').hidden = race.kind === 'cargo';
+  hud['hud-challenge'].hidden = nextMode === 'intro' || !race.event || race.kind === 'drift';
+  byId('hud-score').hidden = race.kind === 'cargo' || race.kind === 'drift';
+  const driftControls = nextMode !== 'intro' && race.kind === 'drift';
+  byId('touch-gas').hidden = driftControls;
+  byId('touch-brake').hidden = !driftControls;
+  byId('keys-pedal').textContent = driftControls ? '↓ / S Тормоз · газ автоматический' : '↑ Газ · отпусти для торможения';
   pauseButton.disabled = !['running', 'paused'].includes(nextMode);
   pauseButton.textContent = nextMode === 'paused' ? 'Продолжить' : 'Пауза';
   if (nextMode === 'running') {
@@ -587,6 +610,8 @@ function setMode(nextMode) {
   } else if (nextMode === 'paused') {
     setOverlay('ЗАЕЗД ПРИОСТАНОВЛЕН', 'Пауза',
       `${race.event?.goal ?? 'Продолжи этот заезд, когда будет удобно.'} «В меню» завершит текущую попытку.`, 'Продолжить');
+  } else if (finished && race.kind === 'drift') {
+    setOverlay('ДРИФТ', 'Тренировка завершена', 'Попробуй снова или вернись в меню.', 'Повторить');
   } else if (finished && race.kind === 'cargo') {
     const delivered = race.cargo.phase === 'done';
     setOverlay('ГРУЗОВОЙ РЕЙС', delivered ? 'Груз доставлен' : 'Рейс прерван',
@@ -663,7 +688,7 @@ function togglePause() {
 }
 
 function spawnTraffic() {
-  if (race.event?.from || race.z < race.nextTrafficAt) return;
+  if (race.kind === 'drift' || race.event?.from || race.z < race.nextTrafficAt) return;
   const index = race.nextTraffic;
   race.nextTraffic++;
   const current = roadSection(race.course, race.z);
@@ -728,8 +753,8 @@ function update(dt) {
   const previousPlayer = { x: race.x, z: race.z, hitsLeft: race.hitsLeft };
   const previousSpeed = race.v;
   const previousLateral = race.lateral;
-  const gas = pressed('gas');
-  const brake = !gas;
+  const brake = race.kind === 'drift' ? pressed('brake') || Boolean(race.driftSpin) : !pressed('gas');
+  const gas = race.kind === 'drift' ? !brake : pressed('gas');
   updateDraft(dt);
 
   const section = roadSection(race.course, race.z);
@@ -737,7 +762,7 @@ function update(dt) {
   const steer = Number(pressed('right')) - Number(pressed('left'));
   race.steerTime = steer === race.heldSteer && steer !== 0 ? Math.min(STEER_RAMP_TIME, race.steerTime + dt) : 0;
   race.heldSteer = steer;
-  // Короткий ввод точнее на парковочной скорости; от 150 км/ч прежний отклик.
+  // Короткое нажатие быстрее набирает угол на малой скорости; на высокой — плавнее.
   const lowSpeedResponse = 1 - smooth((race.v * KM_PER_HOUR - 45) / 105);
   const steerRamp = mix(STEER_RAMP_TIME, .15, lowSpeedResponse);
   const steerInput = steer * mix(mix(.46, .60, lowSpeedResponse), 1, smooth(race.steerTime / steerRamp));
@@ -749,21 +774,28 @@ function update(dt) {
     * smooth((-steer * race.lateral - 12) / 45) * speedLoad;
   race.steerMemory = mix(race.steerMemory, steer, 1 - Math.exp(-7 * dt));
   race.reversalSlip = Math.max(reversal, race.reversalSlip * Math.exp(-5 * dt));
-  const pedalLoad = brake ? .15 : 0;
-  const cornerLoad = (Math.abs(steer) * .55 + Math.abs(slide) / 38) * speedLoad;
-  const grip = clamp(surfaceGrip * (1 - cornerLoad * .35 - pedalLoad), .34, 1);
-  const steeringAtSpeed = smooth((race.v * KM_PER_HOUR - 60) / 240);
-  const lateralIntent = steerInput * Math.min(99, race.v * 2.15) * mix(1, .90, steeringAtSpeed) * (.8 + grip * .2);
-  const targetLateral = lateralIntent - slide * (1 + (1 - grip) * .4);
-  const slip = clamp((1 - grip) * (cornerLoad + Math.abs(targetLateral - race.lateral) / 85) + race.reversalSlip * .43, 0, 1);
-  race.slip = mix(race.slip, slip, 1 - Math.exp(-6 * dt));
-  const lateralGrip = grip * (1 - race.reversalSlip * .43);
-  race.lateral = mix(race.lateral, targetLateral, 1 - Math.exp(-8 * lateralGrip * dt));
   const rolling = clamp(race.v * KM_PER_HOUR / 48, 0, 1);
-  const steeringAngle = steerInput * mix(.42, .15, steeringAtSpeed);
-  const sidewaysMotion = clamp((race.lateral - lateralIntent) / 100, -.55, .55);
-  const heading = rolling * (steeringAngle + sidewaysMotion * .16 + steer * race.reversalSlip * .10);
-  race.yaw = mix(race.yaw, heading, 1 - Math.exp(-19 * dt));
+  if (race.cargo) {
+    // Настройку отложенного грузового режима сохраняем.
+    const pedalLoad = brake ? .15 : 0;
+    const cornerLoad = (Math.abs(steer) * .55 + Math.abs(slide) / 38) * speedLoad;
+    const grip = clamp(surfaceGrip * (1 - cornerLoad * .35 - pedalLoad), .34, 1);
+    const steeringAtSpeed = smooth((race.v * KM_PER_HOUR - 60) / 240);
+    const lateralIntent = steerInput * Math.min(99, race.v * 2.15) * mix(1, .90, steeringAtSpeed) * (.8 + grip * .2);
+    const targetLateral = lateralIntent - slide * (1 + (1 - grip) * .4);
+    const slip = clamp((1 - grip) * (cornerLoad + Math.abs(targetLateral - race.lateral) / 85) + race.reversalSlip * .43, 0, 1);
+    race.slip = mix(race.slip, slip, 1 - Math.exp(-6 * dt));
+    const lateralGrip = grip * (1 - race.reversalSlip * .43);
+    race.lateral = mix(race.lateral, targetLateral, 1 - Math.exp(-8 * lateralGrip * dt));
+    const steeringAngle = steerInput * mix(.42, .15, steeringAtSpeed);
+    const sidewaysMotion = clamp((race.lateral - lateralIntent) / 100, -.55, .55);
+    const heading = rolling * (steeringAngle + sidewaysMotion * .16 + steer * race.reversalSlip * .10);
+    race.yaw = mix(race.yaw, heading, 1 - Math.exp(-19 * dt));
+  } else if (race.kind === 'drift') {
+    updateDriftHandling(dt, steerInput, slide, surfaceGrip, rolling);
+  } else {
+    updateSportsHandling(dt, steerInput, slide, surfaceGrip, speedLoad, rolling);
+  }
   race.x = clamp(race.x + race.lateral * dt, -HALF_ROAD - separation - 60, HALF_ROAD + separation + 60);
 
   race.offroad = roadMargin(race.z, race.x) < 3;
@@ -773,7 +805,12 @@ function update(dt) {
   if (gas && race.drafting) acceleration += 7 * race.draftCharge;
   if (gas && race.boost > 0) acceleration += 16;
   if (race.offroad) acceleration = Math.min(acceleration, race.v > 32 ? -39 : 9);
-  const speedLimit = race.cargo ? CARGO_SPEED_LIMIT : CRUISE_LIMIT * (race.boost > 0 ? 1 + BOOST_SPEED : 1);
+  if (!race.cargo) {
+    // Тяга и тормоз набирают усилие, а не переключают ускорение мгновенно.
+    race.acceleration = mix(race.acceleration, acceleration, 1 - Math.exp(-(brake ? 12 : 7) * dt));
+    acceleration = race.acceleration;
+  }
+  const speedLimit = race.kind === 'drift' ? 160 / KM_PER_HOUR : race.cargo ? CARGO_SPEED_LIMIT : CRUISE_LIMIT * (race.boost > 0 ? 1 + BOOST_SPEED : 1);
   const nextSpeed = race.v + acceleration * dt;
   if (nextSpeed > speedLimit) {
     // Never accelerate past the limit, and let a spent boost bleed off gently.
@@ -784,6 +821,14 @@ function update(dt) {
   race.braking = brake && previousSpeed > .5;
   updateMarks(dt);
   const appliedAcceleration = (race.v - previousSpeed) / dt;
+  if (!race.cargo) {
+    // Фактическая нагрузка при упоре в лимит скорости или полной остановке равна нулю.
+    race.acceleration = appliedAcceleration;
+    if (race.v < .5) {
+      race.lateral *= race.v / .5;
+      race.yawRate *= race.v / .5;
+    }
+  }
   const zoom = -.052 * clamp(appliedAcceleration / 46, -1, 1);
   race.cameraZoom = mix(race.cameraZoom, zoom, 1 - Math.exp(-5 * dt));
   const cameraOffset = rolling * (steerInput * 7 + clamp(race.lateral / 17, -5, 5));
@@ -805,7 +850,11 @@ function update(dt) {
   spawnTraffic();
   updateVehicles(dt, previousPlayer);
   updateNarrowMastery(previousPlayer);
-  chooseRoad();
+  if (race.kind === 'drift') {
+    const index = Math.floor(race.z / SECTION_LENGTH);
+    while (race.course.length <= index + 1) race.course.push(makeDriftSection(race.course.length));
+  } else chooseRoad();
+  if (race.kind === 'drift') return;
   if (race.cargo) {
     if (!race.hitsLeft) setMode('finished');
     else updateCargo(dt);
@@ -834,7 +883,7 @@ function clearDraft() {
 }
 
 function updateDraft(dt) {
-  if (race.cargo || race.damageFor > 0 || race.hitsLeft <= 0 || roadMargin(race.z, race.x) < 3) {
+  if (race.cargo || race.kind === 'drift' || race.damageFor > 0 || race.hitsLeft <= 0 || roadMargin(race.z, race.x) < 3) {
     clearDraft();
     return;
   }
@@ -867,7 +916,14 @@ function updateMarks(dt) {
   const strength = drifting ? clamp(race.slip * 2.4, .4, 1) : .42;
   const wheel = race.cargo ? 3.4 : 4.4;
   for (const side of [-1, 1]) {
-    race.marks.push({ z: race.z - 3.4, x: race.x + side * wheel, age: 0, strength });
+    if (race.kind === 'drift') {
+      const car = carModels.sport;
+      const wide = side * (car.width - 1.15);
+      const depth = -car.wheelbase;
+      const sin = Math.sin(race.yaw), cos = Math.cos(race.yaw);
+      race.marks.push({ z: race.z + (depth * cos - wide * sin + car.wheelbase / 2) * CAR_DEPTH_SCALE,
+        x: race.x + (wide * cos + depth * sin) * CAR_WIDTH_SCALE, age: 0, strength });
+    } else race.marks.push({ z: race.z - 3.4, x: race.x + side * wheel, age: 0, strength });
   }
   if (race.marks.length > MARK_LIMIT) race.marks.splice(0, race.marks.length - MARK_LIMIT);
 }
@@ -963,6 +1019,85 @@ function updateCargoHud() {
   hud['challenge-percent'].textContent = `${completed}/6`;
 }
 
+// Упрощённая модель шин в координатах псевдо-3D трассы, не симулятор в единицах СИ.
+// Сила ограничена сцеплением; загрузка осей не зависит от визуальных настроек.
+function updateSportsHandling(dt, steerInput, slide, surfaceGrip, speedLoad, rolling) {
+  const load = race.weightTransfer;
+  load.longitudinal = mix(load.longitudinal, clamp(race.acceleration / LIFT_OFF_BRAKE, -1, 1), 1 - Math.exp(-5 * dt));
+  load.lateral = mix(load.lateral, clamp(race.lateralAcceleration / 190, -1, 1), 1 - Math.exp(-5 * dt));
+  const brakingLoad = Math.max(0, -load.longitudinal);
+  const grip = surfaceGrip * (1 - Math.abs(load.lateral) * .12 - brakingLoad * speedLoad * .16);
+  // При торможении часть сцепления занята продольным усилием; резкая перекладка
+  // разгружает заднюю ось. Контрруление возвращает траекторию постепенно.
+  const availableGrip = Math.max(.32, grip * (1 - race.reversalSlip * .28));
+  const capacity = mix(290, 180, speedLoad) * availableGrip;
+  const steeringAtSpeed = smooth((race.v * KM_PER_HOUR - 60) / 240);
+  const steeringAngle = mix(.42, .17, steeringAtSpeed);
+  const laneSpeed = Math.min(94, race.v * 2.15) * mix(1, .92, steeringAtSpeed);
+  const headingInfluence = mix(.05, .15, speedLoad);
+  const direction = steerInput * (1 - headingInfluence) + clamp(race.yaw / steeringAngle, -1, 1) * headingInfluence;
+  const target = direction * laneSpeed - slide * (1 + (1 - availableGrip) * .45);
+  const demandedForce = (target - race.lateral) * mix(8.5, 6.5, speedLoad);
+  race.lateralAcceleration = clamp(demandedForce, -capacity, capacity);
+  race.lateral += race.lateralAcceleration * dt;
+  const saturation = smooth((Math.abs(demandedForce) / capacity - .72) / .9) * speedLoad;
+  const slip = clamp(saturation * .50 + race.reversalSlip * .35
+    + brakingLoad * speedLoad * Math.abs(steerInput) * .18 + (1 - surfaceGrip) * speedLoad * .3, 0, .85);
+  race.slip = mix(race.slip, slip, 1 - Math.exp(-5 * dt));
+  const sideSlip = clamp((race.lateral - target) / 110, -.5, .5);
+  const heading = rolling * (steerInput * steeringAngle + sideSlip * .24);
+  // Угловая инерция связывает кузов, пятно контакта и последующую боковую тягу.
+  race.yawRate += ((heading - race.yaw) * 100 - race.yawRate * 16) * dt;
+  race.yawRate = clamp(race.yawRate, -1.6, 1.6);
+  race.yaw = clamp(race.yaw + race.yawRate * dt, -.55, .55);
+}
+
+// Кузов и направление движения меняются с разной скоростью: это создаёт
+// устойчивый угол скольжения, а при перекладке сохраняет боковую инерцию.
+function updateDriftHandling(dt, steer, slide, surfaceGrip, rolling) {
+  const speedFactor = smooth((race.v - 4) / 14);
+  if (race.driftSpin) {
+    const spin = race.driftSpin;
+    spin.elapsed = Math.min(1.4, spin.elapsed + dt);
+    race.yaw = spin.start + spin.direction * (Math.PI * 2 - Math.abs(spin.start)) * smooth(spin.elapsed / 1.4);
+    race.yawRate = 0;
+    race.lateral *= Math.exp(-1.5 * dt);
+    race.lateralAcceleration = -race.lateral * 1.5;
+    race.slip = mix(race.slip, .8, 1 - Math.exp(-6 * dt));
+    if (spin.elapsed >= 1.4) {
+      race.yaw = 0;
+      race.driftAngle = 0;
+      race.driftSpin = null;
+    }
+    return;
+  }
+  // Отпущенный руль не выпрямляет машину под тягой: угол сохраняется,
+  // а противоположное направление постепенно перекладывает кузов.
+  const angleLoad = Math.min(1, Math.abs(race.yaw) / 1.25);
+  const selfTurn = race.yaw * .44 * (1 - angleLoad * angleLoad) * speedFactor;
+  const instability = Math.sin(race.elapsed * 5.7) * .07 * Math.abs(race.yaw) * speedFactor;
+  const targetRate = 1.8 * steer * speedFactor + selfTurn + instability;
+  race.yawRate = mix(race.yawRate, targetRate, 1 - Math.exp(-11 * dt));
+  const straightening = pressed('brake') ? 2.4 : (1 - speedFactor) * 3;
+  race.yaw = (race.yaw + race.yawRate * dt) * Math.exp(-straightening * dt);
+  if (Math.abs(race.yaw) >= 1.25 && race.v > 12) {
+    race.driftSpin = { start: race.yaw, direction: Math.sign(race.yaw), elapsed: 0 };
+    announce('РАЗВОРОТ', 1.4);
+  }
+  race.driftAngle = race.yaw;
+  const targetLateral = Math.sin(race.yaw) * race.v * .8 - clamp(slide, -8, 8);
+  const previousLateral = race.lateral;
+  const grip = mix(.8, 1.8, surfaceGrip);
+  race.lateral = mix(race.lateral, targetLateral, 1 - Math.exp(-grip * dt));
+  race.lateralAcceleration = (race.lateral - previousLateral) / dt;
+  const travelAngle = Math.atan2(race.lateral, Math.max(1, race.v));
+  const slip = clamp(Math.abs(race.yaw - travelAngle) * 1.8 * rolling, 0, 1);
+  race.slip = mix(race.slip, slip, 1 - Math.exp(-6 * dt));
+  const load = race.weightTransfer;
+  load.longitudinal = mix(load.longitudinal, clamp(race.acceleration / LIFT_OFF_BRAKE, -1, 1), 1 - Math.exp(-5 * dt));
+  load.lateral = mix(load.lateral, clamp(race.lateralAcceleration / 80, -1, 1), 1 - Math.exp(-5 * dt));
+}
+
 function updateSuspension(dt, acceleration, lateralAcceleration) {
   const suspension = race.suspension;
   const rolling = smooth(race.v / 30);
@@ -970,9 +1105,11 @@ function updateSuspension(dt, acceleration, lateralAcceleration) {
   const heave = roadTexture * rolling * (race.offroad ? 1.45 : .42);
   // The arcade steering holds a heading during lane changes. Use that sustained
   // cornering load as well as the initial lateral impulse to keep body roll readable.
-  const corneringLoad = Math.sin(race.yaw) * race.v * .65 + lateralAcceleration / 34;
+  const corneringLoad = race.cargo ? Math.sin(race.yaw) * race.v * .65 + lateralAcceleration / 34
+    : race.kind === 'drift' ? race.weightTransfer.lateral * 10 + clamp(race.lateral / 35, -1, 1) * 5
+      : race.weightTransfer.lateral * 13;
   const roll = clamp(corneringLoad / 13, -1, 1) * .18 * (reducedMotion?.matches ? .45 : 1);
-  const pitch = clamp(acceleration / 45, -1, 1) * .087;
+  const pitch = (race.cargo ? clamp(acceleration / 45, -1, 1) : race.weightTransfer.longitudinal) * .087;
   for (const [axis, target] of [['heave', heave], ['roll', roll], ['pitch', pitch]]) {
     const velocity = `${axis}Velocity`;
     const stiffness = axis === 'roll' ? 70 : 105;
@@ -1050,6 +1187,8 @@ function resolveContact(car, contact, sideGap, width) {
       car.changeAt = race.elapsed + 5;
     }
     race.streak = 0;
+    race.multiplier = 1;
+    race.rewards.length = 0;
     clearDraft();
     // Resolve every physical contact, but give the driver time to recover from a pile-up.
     if (race.damageFor <= 0) {
@@ -1078,6 +1217,8 @@ function resolveContact(car, contact, sideGap, width) {
 function brushTraffic(car, sideGap, gap) {
   car.touched = true;
   race.streak = 0;
+  race.multiplier = 1;
+  race.rewards.length = 0;
   const side = sideGap < 0 ? 1 : -1;
   race.suspension.rollVelocity -= side * 1.35;
   race.suspension.heaveVelocity += 4.6;
@@ -1091,13 +1232,13 @@ function scoreOvertake(clearance) {
   const phrase = tier.phrase ?? CLOSE_PHRASES[race.closePasses++ % CLOSE_PHRASES.length];
   race.score += points;
   const previousMultiplier = race.multiplier;
-  race.multiplier += tier.bonus;
   race.passes++;
   markMastery('overtake');
   race.streak++;
   race.bestStreak = Math.max(race.bestStreak, race.streak);
   const milestone = race.streak % 3 === 0;
-  race.rewards.push({ kind: tier.kind, phrase, points, bonus: tier.bonus, previousMultiplier,
+  race.multiplier = Math.min(MAX_MULTIPLIER, 1 + Math.floor(race.streak / 3));
+  race.rewards.push({ kind: tier.kind, phrase, points, bonus: race.multiplier - previousMultiplier, previousMultiplier,
     multiplier: race.multiplier, streak: race.streak, milestone,
     remaining: Math.max(tier.duration, milestone ? 1.25 : 0) });
   playOvertakeSound(tier.kind);
@@ -1495,7 +1636,7 @@ const carModels = {
 };
 
 function drawCar(x, y, size, paint, {
-  model = 'sedan', brake = false, yaw = 0, signal = 0, suspension, spoiler = false, cargo = 0, context = ctx,
+  model = 'sedan', brake = false, yaw = 0, pivotDepth = 0, signal = 0, suspension, spoiler = false, cargo = 0, context = ctx,
 } = {}) {
   const [shade, body, highlight] = paints[paint];
   const car = carModels[model];
@@ -1517,8 +1658,8 @@ function drawCar(x, y, size, paint, {
         + sprungBody.heave + depth * sprungBody.pitch;
       wide = rolledWide;
     }
-    return [x + (wide * cos + depth * sin) * size,
-      y - ((depth * cos - wide * sin) * .38 + height + 3) * size];
+    return [x + (wide * cos + (depth - pivotDepth) * sin) * size,
+      y - (((depth - pivotDepth) * cos + pivotDepth - wide * sin) * .38 + height + 3) * size];
   }), context);
   const level = (wide, back, front, height, offset = 0, frontHeight = height, frontWidth = wide) => [
     [offset - wide, back, height], [offset + wide, back, height],
@@ -1848,7 +1989,10 @@ function drawSkidMarks(scene, state) {
   for (let i = marks.length - 1; i >= 0; i--) {
     const mark = marks[i];
     // Marks are appended by increasing z, so the older ones are all off-screen too.
-    if (mark.z < scene.z - 46) break;
+    if (mark.z < scene.z - 46) {
+      if (state.kind === 'drift') continue;
+      break;
+    }
     const fade = 1 - mark.age / MARK_LIFE;
     if (fade <= .04) continue;
     const head = projection(mark.z + 1.2, scene);
@@ -2128,6 +2272,7 @@ function render() {
   const playerScale = player.k * CAR_WIDTH_SCALE;
   drawCar(playerX, player.y, playerScale, state.cargo ? 'delivery' : profile.paint, {
     model: state.cargo ? 'kei' : 'sport', brake: state.braking, yaw: state.yaw, suspension: state.suspension,
+    pivotDepth: state.kind === 'drift' ? carModels.sport.wheelbase / 2 : 0,
     spoiler: !state.cargo && profile.spoiler,
     cargo: state.cargo ? state.cargo.boxes - Number(state.cargo.active && state.cargo.phase === 'delivery') : 0,
   });
@@ -2181,7 +2326,10 @@ function updateHud() {
   } else if (race.event?.intact) hud.route.textContent = 'ЦЕЛЬ · 3/3';
   else if (race.event?.passes) hud.route.textContent = `ОБГОНЫ · ${Math.min(race.passes, race.event.passes)}/${race.event.passes}`;
   else hud.route.textContent = '';
-  if (race.cargo) updateCargoHud();
+  if (race.kind === 'drift') {
+    hud.route.textContent = 'ДРИФТ · СВОБОДНАЯ ТРЕНИРОВКА';
+    hud['route-detail'].hidden = true;
+  } else if (race.cargo) updateCargoHud();
   else if (race.event) {
     const bar = hud['challenge-progress'];
     const percent = challengePercent();
@@ -2200,6 +2348,9 @@ function updateHud() {
     hud.multiplier.textContent = multiplier;
     hud.multiplier.ariaLabel = `Множитель ${race.multiplier}`;
   }
+  const series = race.multiplier === MAX_MULTIPLIER ? `СЕРИЯ ${race.streak} · МАКС. ×${MAX_MULTIPLIER}`
+    : `${race.streak % 3}/3 ЧИСТЫХ → ×${race.multiplier + 1}`;
+  if (hud['score-series'].textContent !== series) hud['score-series'].textContent = series;
   updateRewardHud(mode === 'running' && !race.damageFor ? race.rewards[0] : undefined);
   const draftTip = drafting && race.boosts === 0;
   const showTip = mode === 'running' && race.countdown <= 0 && race.noticeFor <= 0
@@ -2207,7 +2358,8 @@ function updateHud() {
   hud['driving-tip'].hidden = !showTip;
   if (showTip) {
     const touch = window.matchMedia?.('(pointer: coarse)').matches;
-    const tip = draftTip
+    const tip = race.kind === 'drift' ? (touch ? 'Автогаз · ◀ ▶ — руль · «Тормоз» — замедление' : 'Автогаз · ← → / A D — руль · ↓ / S — тормоз')
+      : draftTip
       ? race.draftCharge >= 1 ? 'РЫВОК ГОТОВ · СМЕСТИСЬ ИЗ СТРУИ' : 'НАБИРАЕМ СТРУЮ · ДЕРЖИСЬ ЗА МАШИНОЙ'
       : touch ? 'Удерживай «Газ» · ◀ ▶ — руль · отпусти газ для торможения'
         : '↑ / W — газ · ← → / A D — руль · отпусти газ для торможения';
@@ -2221,7 +2373,7 @@ function placeHudPanels() {
   const panels = [
     ['hud-health', compact ? .155 : .122, .103], ['hud-nav', .50, .087],
     ['hud-speed', compact ? .845 : .878, .103],
-    ['hud-challenge', .18, .915], ['hud-score', .825, .915],
+    ['hud-challenge', .18, .915],
   ];
   for (const [id, x, y] of panels) {
     const u = x - .5;
@@ -2259,7 +2411,7 @@ function updateRewardHud(reward) {
     hud['reward-title'].textContent = reward.phrase;
     hud['reward-points'].textContent = `+${pointsFormat.format(reward.points)}`;
     const bonus = [reward.bonus ? `×${reward.previousMultiplier} → ×${reward.multiplier}` : '',
-      reward.streak >= 3 ? `ЧИСТАЯ СЕРИЯ · ${reward.streak}` : ''].filter(Boolean).join(' · ');
+      reward.streak >= 3 ? `СЕРИЯ ${reward.streak}` : ''].filter(Boolean).join(' · ');
     hud['reward-bonus'].hidden = !bonus;
     hud['reward-bonus'].textContent = bonus;
     if (!reducedMotion?.matches) {
@@ -2404,8 +2556,8 @@ function updateAudio() {
   });
 }
 
-const keymap = { ArrowUp: 'gas', ArrowLeft: 'left', ArrowRight: 'right',
-  KeyW: 'gas', KeyA: 'left', KeyD: 'right' };
+const keymap = { ArrowUp: 'gas', ArrowDown: 'brake', ArrowLeft: 'left', ArrowRight: 'right',
+  KeyW: 'gas', KeyS: 'brake', KeyA: 'left', KeyD: 'right' };
 function clearControls() {
   keys.clear();
   heldCodes.clear();
