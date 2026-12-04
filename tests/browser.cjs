@@ -70,6 +70,10 @@ browser.on('error', error => { launchError = error; });
   await call('Page.navigate', { url: pathToFileURL(resolve(root, 'index.html')).href });
   for (let i = 0; i < 100 && !await run(`typeof preview !== 'undefined'`); i++) await delay(100);
   await run('document.fonts.ready');
+  const menuDistance = await run('preview.z'); await delay(100);
+  assert.ok(await run('preview.z') > menuDistance, 'трасса движется в главном меню');
+  await click('#sound'); assert.equal(await run("byId('sound').getAttribute('aria-pressed')"), 'false');
+  await click('#sound'); assert.equal(await run("byId('sound').getAttribute('aria-pressed')"), 'true');
   await click('#play'); await key('ArrowUp', true, 38); await delay(3800);
   assert.ok(await run('race.v') > 4);
   await key('ArrowRight', true, 39); await delay(300); await key('ArrowRight', false, 39);
@@ -98,7 +102,7 @@ browser.on('error', error => { launchError = error; });
       await run(`${scenes[name]} placeHudPanels();render();updateHud();`); await delay(200);
       assert.equal(await run('document.documentElement.scrollWidth <= innerWidth'),true);
       if(name==='intro') {
-        for (const selector of ['#play','#challenge','#garage','.home-kicker','.home-mode','.home-controls']) {
+        for (const selector of ['#title','#play','#challenge','#garage','#sound','.home-mode','.home-controls']) {
           const box = await run(`(() => {const b=document.querySelector('${selector}').getBoundingClientRect(),s=gameScreen.getBoundingClientRect();return {inside:b.left>=s.left&&b.right<=s.right&&b.top>=s.top&&b.bottom<=s.bottom,height:b.height};})()`);
           assert.equal(box.inside,true,`${w}: ${selector}`);
           assert.ok(box.height >= (selector.startsWith('#') ? 44 : 1),`${w}: ${selector}`);
@@ -120,6 +124,36 @@ browser.on('error', error => { launchError = error; });
       await shot(`${name}-${w}`);
     }
   }
+  await size(320,568,true);
+  const slipstream = await run(`(() => {
+    start(); race.countdown = 0; race.z = 180; race.v = 65; race.elapsed = 12;
+    race.traffic = [{z: 370, x: 0, v: 22, lane: 0, branch: 0, model: 'sedan', paint: 'teal'}];
+    race.streak = 6; race.multiplier = 3;
+    placeHudPanels();
+    for (let i = 0; i < 80; i++) updateDraft(STEP);
+    updateHud();
+    const caption = hud['speed-caption'];
+    const charging = caption.textContent;
+    const captionFits = caption.getBoundingClientRect().left >= hud['hud-speed'].getBoundingClientRect().left;
+    const multiplierColor = getComputedStyle(hud.multiplier).color;
+    race.x = 45; render();
+    const bluePixels = () => {
+      const {data} = ctx.getImageData(0, 0, WIDTH, HEIGHT);
+      let total = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] === 98 && data[i + 1] === 157 && data[i + 2] === 255) total++;
+      }
+      return total;
+    };
+    const before = bluePixels();
+    updateDraft(STEP); render(); updateHud();
+    return { charging, captionFits, blueFlame: bluePixels() > before, speedLabel: caption.textContent,
+      message: hud.message.textContent, reward: hud.reward.innerText.trim(), score: hud.score.textContent,
+      multiplier: hud.multiplier.textContent, sameMultiplierColor: getComputedStyle(hud.multiplier).color === multiplierColor };
+  })()`);
+  assert.deepEqual(slipstream, { charging: 'СПЛИТСТРИМ', captionFits: true, blueFlame: true, speedLabel: 'КМ/Ч',
+    message: '', reward: '+2', score: '2', multiplier: '×3', sameMultiplierColor: true });
+  await delay(180); await shot('slipstream-320');
   // Фиксированный манёвр: кузов и следы используют настоящее состояние новой физики.
   await size(1000,820);
   const handling = await run(`(() => {
@@ -162,7 +196,31 @@ browser.on('error', error => { launchError = error; });
   await shot('drift');
   await run(`keys.delete('right');keys.add('left');update(STEP)`);
   assert.ok(await run('race.lateral') > 0);
-  await run('clearControls()');
+  const driftRun = await run(`(() => {
+    clearControls(); start(EVENTS.drift, true); race.countdown = 0;
+    let upshiftPitch = 0;
+    for (let i = 0; i < 600; i++) {
+      const gear = race.driftTransmission.gear;
+      update(STEP);
+      if (gear === 0 && race.driftTransmission.gear === 1) upshiftPitch = race.suspension.pitchVelocity;
+    }
+    updateHud();
+    return { speed: Number(hud.speed.textContent), upshiftPitch };
+  })()`);
+  assert.ok(driftRun.speed >= 249 && driftRun.speed <= 250, JSON.stringify(driftRun));
+  assert.ok(driftRun.upshiftPitch < -.1, JSON.stringify(driftRun));
+  await click('#pause'); await click('#menu');
+  for (const [width, height] of [[320,568],[640,360]]) {
+    await size(width,height,true);
+    assert.equal(await run('overlay.scrollHeight <= overlay.clientHeight + 1'), true, `быстрый повтор на ${width}`);
+    const repeat = await run(`(() => {
+      const box = resumeButton.getBoundingClientRect(), screen = gameScreen.getBoundingClientRect();
+      return box.height >= 44 && box.bottom <= screen.bottom && box.left >= screen.left && box.right <= screen.right;
+    })()`);
+    assert.equal(repeat, true, `кнопка повтора на ${width}`);
+    await shot(`menu-repeat-${width}`);
+  }
+  await click('#resume'); assert.equal(await run('race.kind'), 'drift');
   const touchResults = {};
   for(const cargo of [false,true]) {
     await size(390,844,true);

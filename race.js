@@ -13,6 +13,7 @@ const pauseButton = byId('pause');
 const soundButton = byId('sound');
 const musicButton = byId('music');
 const playButton = byId('play');
+const playLabel = byId('play-label');
 const challengeButton = byId('challenge');
 const garageButton = byId('garage');
 const menuButton = byId('menu');
@@ -46,6 +47,10 @@ const HALF_ROAD = 86;
 const CAMERA_DISTANCE = 75;
 const KM_PER_HOUR = 3.6;
 const CRUISE_LIMIT = 300 / KM_PER_HOUR;
+const DRIFT_SPEED_LIMIT = 250 / KM_PER_HOUR;
+const DRIFT_SPIN_ANGLE = 1.25;
+const DRIFT_ANGLE_SLOWDOWN_SCALE = 1 / 1.3;
+const ENGINE_SHIFT_TIME = .18;
 const LIFT_OFF_BRAKE = 40;
 const TRACK_UNITS_PER_METRE = 1.7;
 const LANE_SIGNAL_TIME = .74;
@@ -75,12 +80,13 @@ const MAX_HITS = 3;
 const DAMAGE_RECOVERY = .95;
 const MARK_LIFE = 2.4;
 const MARK_LIMIT = 220;
-const DRAFT_GAP = 135;
+const DRAFT_GAP = 202.5;
 const DRAFT_WIDTH = 34;
 const DRAFT_BUILD = .55;
 const DRAFT_RELEASE = .7;
 const BOOST_TIME = 1.35;
 const BOOST_SPEED = .06;
+const DRAFT_POINTS = 2;
 const DAY_MS = 86400000;
 const CARGO_ZONE_START = 1370;
 const CARGO_ZONE_END = 1490;
@@ -530,6 +536,7 @@ function newRace(event = null) {
   }];
   return {
     kind: event === EVENTS.drift ? 'drift' : event === EVENTS.cargo ? 'cargo' : event ? 'challenge' : 'endless', event, seed, practiceMerge: false, narrowClean: false,
+    driftTransmission: event === EVENTS.drift ? { gear: 0, shiftTime: 0, rpmDrop: 0 } : null,
     cargo: event === EVENTS.cargo ? { phase: 'pickup', boxes: 0, transfer: 0, active: false,
       shutters: {}, depotIndex: null, opening: false, finishing: false } : null,
     z: from, x: 0, v: training ? 20 : 0, lateral: 0, yaw: 0, slip: 0, elapsed: 0, countdown: 2.5,
@@ -604,8 +611,7 @@ function setMode(nextMode) {
   }
   clearControls();
   if (nextMode === 'intro') {
-    setOverlay('', '', '', 'В путь');
-    byId('title').replaceChildren('Последний', document.createElement('br'), 'свет');
+    setOverlay('', 'Последний свет', '', 'В путь');
     updateReturnAction();
   } else if (nextMode === 'paused') {
     setOverlay('ЗАЕЗД ПРИОСТАНОВЛЕН', 'Пауза',
@@ -679,7 +685,7 @@ function setOverlay(eyebrow, title, description, action) {
   const detail = byId('description');
   detail.hidden = !description;
   detail.textContent = description;
-  playButton.textContent = action;
+  playLabel.textContent = action;
 }
 
 function togglePause() {
@@ -753,8 +759,9 @@ function update(dt) {
   const previousPlayer = { x: race.x, z: race.z, hitsLeft: race.hitsLeft };
   const previousSpeed = race.v;
   const previousLateral = race.lateral;
-  const brake = race.kind === 'drift' ? pressed('brake') || Boolean(race.driftSpin) : !pressed('gas');
-  const gas = race.kind === 'drift' ? !brake : pressed('gas');
+  const drifting = race.kind === 'drift';
+  const brake = drifting ? pressed('brake') || Boolean(race.driftSpin) : !pressed('gas');
+  const gas = !brake;
   updateDraft(dt);
 
   const section = roadSection(race.course, race.z);
@@ -791,10 +798,14 @@ function update(dt) {
     const sidewaysMotion = clamp((race.lateral - lateralIntent) / 100, -.55, .55);
     const heading = rolling * (steeringAngle + sidewaysMotion * .16 + steer * race.reversalSlip * .10);
     race.yaw = mix(race.yaw, heading, 1 - Math.exp(-19 * dt));
-  } else if (race.kind === 'drift') {
+  } else if (drifting) {
     updateDriftHandling(dt, steerInput, slide, surfaceGrip, rolling);
   } else {
     updateSportsHandling(dt, steerInput, slide, surfaceGrip, speedLoad, rolling);
+  }
+  if (drifting) {
+    const lateralLimit = race.v * TRACK_UNITS_PER_METRE;
+    race.lateral = clamp(race.lateral, -lateralLimit, lateralLimit);
   }
   race.x = clamp(race.x + race.lateral * dt, -HALF_ROAD - separation - 60, HALF_ROAD + separation + 60);
 
@@ -804,13 +815,24 @@ function update(dt) {
   if (gas) acceleration -= race.slip * 5;
   if (gas && race.drafting) acceleration += 7 * race.draftCharge;
   if (gas && race.boost > 0) acceleration += 16;
+  if (drifting) {
+    const shiftLoad = updateDriftTransmission(dt);
+    acceleration = gas ? acceleration * (1 - shiftLoad) : acceleration - shiftLoad * 10;
+    if (gas) {
+      // Квадратичная потеря скорости нарастает быстрее у предельного угла.
+      const angleRatio = clamp(Math.abs(race.yaw) / DRIFT_SPIN_ANGLE, 0, 1);
+      const targetSpeed = DRIFT_SPEED_LIMIT * (1 - .42 * angleRatio ** 2 * DRIFT_ANGLE_SLOWDOWN_SCALE);
+      const decelerationLimit = mix(10, 22, angleRatio) * DRIFT_ANGLE_SLOWDOWN_SCALE;
+      acceleration = Math.min(acceleration, Math.max(-decelerationLimit, (targetSpeed - race.v) * 2.8));
+    }
+  }
   if (race.offroad) acceleration = Math.min(acceleration, race.v > 32 ? -39 : 9);
   if (!race.cargo) {
     // Тяга и тормоз набирают усилие, а не переключают ускорение мгновенно.
     race.acceleration = mix(race.acceleration, acceleration, 1 - Math.exp(-(brake ? 12 : 7) * dt));
     acceleration = race.acceleration;
   }
-  const speedLimit = race.kind === 'drift' ? 160 / KM_PER_HOUR : race.cargo ? CARGO_SPEED_LIMIT : CRUISE_LIMIT * (race.boost > 0 ? 1 + BOOST_SPEED : 1);
+  const speedLimit = drifting ? DRIFT_SPEED_LIMIT : race.cargo ? CARGO_SPEED_LIMIT : CRUISE_LIMIT * (race.boost > 0 ? 1 + BOOST_SPEED : 1);
   const nextSpeed = race.v + acceleration * dt;
   if (nextSpeed > speedLimit) {
     // Never accelerate past the limit, and let a spent boost bleed off gently.
@@ -833,7 +855,8 @@ function update(dt) {
   race.cameraZoom = mix(race.cameraZoom, zoom, 1 - Math.exp(-5 * dt));
   const cameraOffset = rolling * (steerInput * 7 + clamp(race.lateral / 17, -5, 5));
   race.cameraOffset = mix(race.cameraOffset, cameraOffset, 1 - Math.exp(-4 * dt));
-  race.z += trackAdvance(race.v, dt, race.z, race.x);
+  const forwardSpeed = drifting ? driftForwardSpeed() : race.v;
+  race.z += trackAdvance(forwardSpeed, dt, race.z, race.x);
   race.elapsed += dt;
   race.hit = Math.max(0, race.hit - dt);
   race.damageFor = Math.max(0, race.damageFor - dt);
@@ -850,11 +873,12 @@ function update(dt) {
   spawnTraffic();
   updateVehicles(dt, previousPlayer);
   updateNarrowMastery(previousPlayer);
-  if (race.kind === 'drift') {
+  if (drifting) {
     const index = Math.floor(race.z / SECTION_LENGTH);
     while (race.course.length <= index + 1) race.course.push(makeDriftSection(race.course.length));
-  } else chooseRoad();
-  if (race.kind === 'drift') return;
+    return;
+  }
+  chooseRoad();
   if (race.cargo) {
     if (!race.hitsLeft) setMode('finished');
     else updateCargo(dt);
@@ -898,7 +922,8 @@ function updateDraft(dt) {
     race.boost = BOOST_TIME;
     race.boosts++;
     race.draftCharge = 0;
-    announce('РЫВОК ИЗ СТРУИ', .9);
+    race.score += DRAFT_POINTS;
+    race.rewards.push({ kind: 'draft', points: DRAFT_POINTS, remaining: .85 });
     playBoostSound();
   }
 }
@@ -1073,14 +1098,15 @@ function updateDriftHandling(dt, steer, slide, surfaceGrip, rolling) {
   }
   // Отпущенный руль не выпрямляет машину под тягой: угол сохраняется,
   // а противоположное направление постепенно перекладывает кузов.
-  const angleLoad = Math.min(1, Math.abs(race.yaw) / 1.25);
-  const selfTurn = race.yaw * .44 * (1 - angleLoad * angleLoad) * speedFactor;
-  const instability = Math.sin(race.elapsed * 5.7) * .07 * Math.abs(race.yaw) * speedFactor;
+  const angleLoad = Math.min(1, Math.abs(race.yaw) / DRIFT_SPIN_ANGLE);
+  const selfTurn = race.yaw * .62 * (1 - angleLoad ** 3) * speedFactor;
+  const wobble = Math.sin(race.elapsed * 5.7) * .7 + Math.sin(race.elapsed * 9.1) * .3;
+  const instability = wobble * .17 * race.yaw * speedFactor;
   const targetRate = 1.8 * steer * speedFactor + selfTurn + instability;
   race.yawRate = mix(race.yawRate, targetRate, 1 - Math.exp(-11 * dt));
   const straightening = pressed('brake') ? 2.4 : (1 - speedFactor) * 3;
   race.yaw = (race.yaw + race.yawRate * dt) * Math.exp(-straightening * dt);
-  if (Math.abs(race.yaw) >= 1.25 && race.v > 12) {
+  if (Math.abs(race.yaw) >= DRIFT_SPIN_ANGLE && race.v > 12) {
     race.driftSpin = { start: race.yaw, direction: Math.sign(race.yaw), elapsed: 0 };
     announce('РАЗВОРОТ', 1.4);
   }
@@ -1090,12 +1116,34 @@ function updateDriftHandling(dt, steer, slide, surfaceGrip, rolling) {
   const grip = mix(.8, 1.8, surfaceGrip);
   race.lateral = mix(race.lateral, targetLateral, 1 - Math.exp(-grip * dt));
   race.lateralAcceleration = (race.lateral - previousLateral) / dt;
-  const travelAngle = Math.atan2(race.lateral, Math.max(1, race.v));
+  const travelAngle = Math.atan2(race.lateral / TRACK_UNITS_PER_METRE, Math.max(1, driftForwardSpeed()));
   const slip = clamp(Math.abs(race.yaw - travelAngle) * 1.8 * rolling, 0, 1);
   race.slip = mix(race.slip, slip, 1 - Math.exp(-6 * dt));
   const load = race.weightTransfer;
   load.longitudinal = mix(load.longitudinal, clamp(race.acceleration / LIFT_OFF_BRAKE, -1, 1), 1 - Math.exp(-5 * dt));
   load.lateral = mix(load.lateral, clamp(race.lateralAcceleration / 80, -1, 1), 1 - Math.exp(-5 * dt));
+}
+
+function driftForwardSpeed() {
+  const lateralSpeed = race.lateral / TRACK_UNITS_PER_METRE;
+  return Math.sqrt(Math.max(0, race.v ** 2 - lateralSpeed ** 2));
+}
+
+function updateDriftTransmission(dt) {
+  const transmission = race.driftTransmission;
+  const gear = selectEngineGear(transmission.gear, race.v);
+  if (gear !== transmission.gear) {
+    transmission.rpmDrop = engineRpm(race.v, transmission.gear) - engineRpm(race.v, gear);
+    transmission.gear = gear;
+    transmission.shiftTime = ENGINE_SHIFT_TIME;
+    // Провал тяги разгружает заднюю ось. На понижении кузов клюёт от торможения двигателем.
+    const pitchKick = Math.abs(transmission.rpmDrop) / 2500 * .7;
+    race.suspension.pitchVelocity -= pitchKick * (reducedMotion?.matches ? .45 : 1);
+  }
+  const load = clamp(Math.abs(transmission.rpmDrop) / 2500, 0, .7)
+    * smooth(transmission.shiftTime / ENGINE_SHIFT_TIME);
+  transmission.shiftTime = Math.max(0, transmission.shiftTime - dt);
+  return load;
 }
 
 function updateSuspension(dt, acceleration, lateralAcceleration) {
@@ -2084,9 +2132,9 @@ function drawBoostFlames(x, y, scale, strength, time) {
     const flameX = x + side * 6.6 * scale;
     const flameY = y - 2.2 * scale;
     const reach = (8 + 6 * flicker) * scale * strength;
-    polygon('#ff9d5c', [[flameX - 1.9 * scale, flameY], [flameX + 1.9 * scale, flameY],
+    polygon('#629dff', [[flameX - 1.9 * scale, flameY], [flameX + 1.9 * scale, flameY],
       [flameX + .7 * scale, flameY + reach], [flameX - .7 * scale, flameY + reach]]);
-    polygon('#ffe6a8', [[flameX - 1.0 * scale, flameY], [flameX + 1.0 * scale, flameY],
+    polygon('#cef0ff', [[flameX - 1.0 * scale, flameY], [flameX + 1.0 * scale, flameY],
       [flameX + .3 * scale, flameY + reach * .58], [flameX - .3 * scale, flameY + reach * .58]]);
   }
 }
@@ -2302,12 +2350,12 @@ function updateHud() {
     hud['health-lamps'].className = `health-lamps health-${race.hitsLeft}`;
   }
   hud.speed.textContent = String(Math.round(race.v * KM_PER_HOUR)).padStart(3, '0');
-  hud.velocity.style.width = `${Math.min(100, race.v / CRUISE_LIMIT * 100)}%`;
+  const gaugeLimit = race.kind === 'drift' ? DRIFT_SPEED_LIMIT : CRUISE_LIMIT;
+  hud.velocity.style.width = `${Math.min(100, race.v / gaugeLimit * 100)}%`;
   const boosting = race.boost > 0;
   const drafting = !boosting && race.drafting && race.draftCharge > .08;
-  const caption = boosting ? 'РЫВОК' : drafting ? 'В СТРУЕ' : 'КМ/Ч';
+  const caption = drafting ? 'СПЛИТСТРИМ' : 'КМ/Ч';
   if (hud['speed-caption'].textContent !== caption) hud['speed-caption'].textContent = caption;
-  hud['hud-speed'].classList.toggle('boost', boosting);
   hud['hud-speed'].classList.toggle('drafting', drafting);
   const position = sectionPosition(race.z);
   const section = roadSection(race.course, race.z);
@@ -2360,7 +2408,7 @@ function updateHud() {
     const touch = window.matchMedia?.('(pointer: coarse)').matches;
     const tip = race.kind === 'drift' ? (touch ? 'Автогаз · ◀ ▶ — руль · «Тормоз» — замедление' : 'Автогаз · ← → / A D — руль · ↓ / S — тормоз')
       : draftTip
-      ? race.draftCharge >= 1 ? 'РЫВОК ГОТОВ · СМЕСТИСЬ ИЗ СТРУИ' : 'НАБИРАЕМ СТРУЮ · ДЕРЖИСЬ ЗА МАШИНОЙ'
+      ? race.draftCharge >= 1 ? 'СПЛИТСТРИМ ГОТОВ · СМЕСТИСЬ В СТОРОНУ' : 'СПЛИТСТРИМ · ДЕРЖИСЬ ЗА МАШИНОЙ'
       : touch ? 'Удерживай «Газ» · ◀ ▶ — руль · отпусти газ для торможения'
         : '↑ / W — газ · ← → / A D — руль · отпусти газ для торможения';
     if (hud['driving-tip'].textContent !== tip) hud['driving-tip'].textContent = tip;
@@ -2408,7 +2456,8 @@ function updateRewardHud(reward) {
     if (!reward) return;
 
     hud.reward.className = `reward reward-${reward.kind}${reward.milestone ? ' reward-milestone' : ''}`;
-    hud['reward-title'].textContent = reward.phrase;
+    hud['reward-title'].hidden = !reward.phrase;
+    hud['reward-title'].textContent = reward.phrase ?? '';
     hud['reward-points'].textContent = `+${pointsFormat.format(reward.points)}`;
     const bonus = [reward.bonus ? `×${reward.previousMultiplier} → ×${reward.multiplier}` : '',
       reward.streak >= 3 ? `СЕРИЯ ${reward.streak}` : ''].filter(Boolean).join(' · ');
@@ -2513,6 +2562,18 @@ function playOvertakeSound(kind) {
   }
 }
 
+function selectEngineGear(gear, speed) {
+  while (gear < ENGINE_GEARS.length - 1 && speed >= ENGINE_GEARS[gear]) gear++;
+  // Separate downshift thresholds prevent hunting near a shift point.
+  while (gear > 0 && speed < ENGINE_GEARS[gear - 1] * .78) gear--;
+  return gear;
+}
+
+function engineRpm(speed, gear) {
+  // The sixth gear is an overdrive: cruising at 300 km/h settles around 2700 RPM.
+  return Math.max(850, speed / ENGINE_GEARS[gear] * (gear === 5 ? 2700 : 4400));
+}
+
 function updateAudio() {
   if (!audio) return;
   const { context, motor, motorBody, gain, filter, windFilter, windGain, effects } = audio;
@@ -2526,16 +2587,16 @@ function updateAudio() {
   engine.acceleration = mix(engine.acceleration, acceleration, 1 - Math.exp(-5 * dt));
   engine.speed = speed;
   engine.time = now;
-  const previousGear = engine.gear;
-  while (engine.gear < ENGINE_GEARS.length - 1 && speed >= ENGINE_GEARS[engine.gear]) engine.gear++;
-  // Separate downshift thresholds prevent hunting near a shift point.
-  while (engine.gear > 0 && speed < ENGINE_GEARS[engine.gear - 1] * .78) engine.gear--;
-  if (engine.gear !== previousGear) engine.shiftUntil = now + .18;
-  const shifting = now < engine.shiftUntil;
-  const gas = pressed('gas') && !race?.countdown;
+  const transmission = race?.driftTransmission;
+  if (!transmission) {
+    const gear = selectEngineGear(engine.gear, speed);
+    if (gear !== engine.gear) engine.shiftUntil = now + ENGINE_SHIFT_TIME;
+    engine.gear = gear;
+  }
+  const shifting = transmission ? transmission.shiftTime > 0 : now < engine.shiftUntil;
+  const gas = (transmission ? !pressed('brake') && !race.driftSpin : pressed('gas')) && !race?.countdown;
   const load = gas ? .18 + .82 * smooth(Math.max(0, engine.acceleration) / 18) : .08;
-  // The sixth gear is an overdrive: cruising at 300 km/h settles around 2700 RPM.
-  const rpm = Math.max(850, speed / ENGINE_GEARS[engine.gear] * (engine.gear === 5 ? 2700 : 4400));
+  const rpm = engineRpm(speed, transmission?.gear ?? engine.gear);
   const firingFrequency = rpm / 30;
   motor.frequency.setTargetAtTime(firingFrequency, now, .065);
   motorBody.frequency.setTargetAtTime(firingFrequency * .50, now, .09);

@@ -239,22 +239,26 @@ test('a new race starts without marks from the previous run', () => {
   assert.equal(game.run('newRace().marks.length'), 0);
 });
 
-test('drafting charges behind an aligned car and fires a slingshot on release', () => {
+test('slipstream reaches 202.5 units and awards flat points once on release', () => {
   const game = createGame();
-  const out = game.run(`
+  const result = game.run(`
     race = newRace(); race.countdown = 0; race.v = 80; race.x = 0; race.hitsLeft = 3;
-    race.offroad = false; race.damageFor = 0;
-    race.traffic = [{ z: race.z + 40, x: 0, v: 22, lane: 0, branch: 0 }];
-    for (let i = 0; i < 80; i++) updateDraft(STEP);
-    const drafting = race.drafting, charge = race.draftCharge;
-    race.traffic = [];
+    race.streak = 6; race.multiplier = 3;
+    race.traffic = [{ z: race.z + 202.51, x: 0, v: 22, lane: 0, branch: 0 }];
     updateDraft(STEP);
-    [drafting, charge, race.boost, race.draftCharge, BOOST_TIME];
+    const outside = race.draftCharge;
+    race.traffic[0].z = race.z + 202.5;
+    for (let i = 0; i < 80; i++) updateDraft(STEP);
+    const charged = race.drafting && race.draftCharge === 1;
+    race.x = 45;
+    updateDraft(STEP);
+    const activated = race.boost === BOOST_TIME && race.draftCharge === 0;
+    for (let i = 0; i < 80; i++) updateDraft(STEP);
+    const reward = race.rewards[0];
+    [outside, charged, activated, race.score, race.multiplier, race.streak,
+      race.boosts, race.rewards.length, reward?.points, race.notice];
   `);
-  assert.equal(out[0], true);
-  assert.equal(out[1], 1);
-  assert.equal(out[2], out[4]);
-  assert.equal(out[3], 0);
+  assert.deepEqual(Array.from(result), [0, true, true, 2, 3, 6, 1, 1, 2, '']);
 });
 
 test('drafting needs alignment and never engages in the cargo run', () => {
@@ -311,14 +315,16 @@ test('a hit or a trip off-road cancels the slingshot', () => {
   assert.ok(out[2] < 1);
 });
 
-test('the speed panel names drafting and boost', () => {
+test('the speed panel names slipstream while the activation only shows points', () => {
   const game = createGame();
   game.run(`start(); race.countdown = 0; race.drafting = true; race.draftCharge = .6; race.boost = 0; updateHud();`);
-  assert.equal(game.elements.get('speed-caption').textContent, 'В СТРУЕ');
-  game.run(`race.boost = 1; updateHud();`);
-  assert.equal(game.elements.get('speed-caption').textContent, 'РЫВОК');
-  game.run(`race.boost = 0; race.drafting = false; updateHud();`);
+  assert.equal(game.elements.get('speed-caption').textContent, 'СПЛИТСТРИМ');
+  game.run(`race.v = 60; race.traffic = []; race.draftCharge = 1; updateDraft(STEP); updateHud();`);
   assert.equal(game.elements.get('speed-caption').textContent, 'КМ/Ч');
+  assert.equal(game.elements.get('message').textContent, '');
+  assert.equal(game.elements.get('reward-points').textContent, '+2');
+  assert.equal(game.elements.get('reward-title').hidden, true);
+  assert.equal(game.elements.get('reward-bonus').hidden, true);
 });
 
 test('an active boost and its charge are cleared by damage, shoulder or cargo', () => {
@@ -635,18 +641,20 @@ test('drift angle produces stronger lateral motion in either direction', () => {
 test('drift self-turn is stronger and nonlinear in either direction', () => {
   const game = createGame();
   const rates = game.run(`
-    const rateAt = angle => {
-      race = newRace(EVENTS.drift); race.v = 35; race.yaw = angle; race.elapsed = 0;
+    const rateAt = (angle, elapsed = 0) => {
+      race = newRace(EVENTS.drift); race.v = 35; race.yaw = angle; race.elapsed = elapsed;
       updateDriftHandling(STEP, 0, 0, 1, 1);
       return race.yawRate / (1 - Math.exp(-11 * STEP));
     };
-    [rateAt(.3), rateAt(.6), rateAt(-.6)];
+    [rateAt(.3), rateAt(.6), rateAt(-.6), rateAt(.6, .2), rateAt(.6, .7), rateAt(0, .2)];
   `);
-  const previous = angle => angle * .22 * (1 - angle / 1.25);
-  assert.ok(rates[0] > previous(.3) * 2);
-  assert.ok(rates[1] > previous(.6) * 2);
+  const previous = angle => angle * .44 * (1 - (angle / 1.25) ** 2);
+  assert.ok(rates[0] > previous(.3) * 1.3);
+  assert.ok(rates[1] > previous(.6) * 1.3);
   assert.ok(rates[1] < rates[0] * 2, 'усиление зависит от угла нелинейно');
   assert.ok(Math.abs(rates[1] + rates[2]) < 1e-9);
+  assert.ok(rates[3] > rates[1] && rates[4] < rates[1]);
+  assert.equal(rates[5], 0, 'на прямой нет самопроизвольного рыскания');
 });
 
 test('drift transitions carry angular momentum and gently turn into the slide', () => {
@@ -715,6 +723,73 @@ test('drift extends its track, pauses and retains the selected mode', () => {
   assert.equal(game.run('returnEvent() === EVENTS.drift'), true);
   game.run(`togglePause(); start(race.event, true);`);
   assert.equal(game.run('race.kind'), 'drift');
+});
+
+test('equal increases in drift angle cause larger speed losses near the spin limit', () => {
+  const game = createGame();
+  const speeds = game.run(`
+    const speedAt = angle => {
+      start(EVENTS.drift); race.countdown = 0;
+      for (let i = 0; i < 720; i++) {
+        // Удерживаем заданный угол и остаёмся на асфальте для сравнения.
+        race.x = 0; race.yaw = angle; race.yawRate = 0;
+        update(STEP);
+      }
+      return race.v * KM_PER_HOUR;
+    };
+    [speedAt(0), speedAt(.4), speedAt(.8), speedAt(1.2), speedAt(-1.2)];
+  `);
+  assert.ok(speeds[0] > 249 && speeds[0] <= 250, `максимальная скорость: ${speeds[0]}`);
+  const [shallow, medium, nearLimit] = speeds.slice(1, 4).map((speed, i) => speeds[i] - speed);
+  assert.ok(shallow > 5 && medium > shallow * 2 && nearLimit > medium * 1.4, `скорости: ${speeds}`);
+  const expectedNearLimit = 250 * (1 - .42 / 1.3 * (1.2 / 1.25) ** 2);
+  assert.ok(Math.abs(speeds[3] - expectedNearLimit) < .2, `скорость у предельного угла: ${speeds[3]}`);
+  assert.ok(Math.abs(speeds[3] - speeds[4]) < .1);
+});
+
+test('drift sheds speed fastest near the spin limit even from the same starting speed', () => {
+  const game = createGame();
+  const losses = game.run(`
+    const lossAt = angle => {
+      start(EVENTS.drift); race.countdown = 0;
+      race.v = DRIFT_SPEED_LIMIT;
+      race.driftTransmission.gear = selectEngineGear(0, race.v);
+      for (let i = 0; i < 30; i++) {
+        race.x = 0; race.yaw = angle; race.yawRate = 0;
+        update(STEP);
+      }
+      return (DRIFT_SPEED_LIMIT - race.v) * KM_PER_HOUR;
+    };
+    [lossAt(.4), lossAt(.8), lossAt(1.2)];
+  `);
+  assert.ok(losses[0] > 0 && losses[1] > losses[0] && losses[2] > losses[1], `потери скорости: ${losses}`);
+});
+
+test('drift shifts interrupt traction and pitch the body with audio muted', () => {
+  const game = createGame();
+  const shifts = game.run(`
+    const shiftAt = (speed, previousGear, brake) => {
+      start(EVENTS.drift); race.countdown = 0; race.v = speed;
+      race.driftTransmission.gear = previousGear;
+      if (brake) keys.add('brake');
+      update(STEP);
+      const {gear, rpmDrop, shiftTime} = race.driftTransmission;
+      const firstStep = [gear, rpmDrop, shiftTime, race.v - speed, race.suspension.pitchVelocity];
+      for (let i = 0; i < 25; i++) update(STEP);
+      return [...firstStep, race.driftTransmission.shiftTime];
+    };
+    muted = true;
+    [shiftAt(12.01, 0, false), shiftAt(12.01, 1, false), shiftAt(9.3, 1, true), shiftAt(9.3, 0, true)];
+  `);
+  const [up, steadyGas, down, steadyBrake] = shifts;
+  assert.equal(up[0], 1);
+  assert.equal(down[0], 0);
+  assert.ok(up[1] > 0 && down[1] < 0 && up[2] > 0 && down[2] > 0);
+  assert.ok(up[3] > 0 && up[3] < steadyGas[3]);
+  assert.ok(down[3] < steadyBrake[3]);
+  assert.ok(up[4] < -.1 && down[4] < -.1);
+  assert.equal(up[5], 0);
+  assert.equal(down[5], 0);
 });
 
 test('malformed saves fall back to usable defaults', () => {

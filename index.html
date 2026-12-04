@@ -59,10 +59,8 @@
       <div class="overlay" id="overlay">
         <div class="intro">
           <div class="home-heading">
-            <p class="home-kicker">НОЧНОЕ ШОССЕ <span aria-hidden="true">/ 01</span></p>
             <p id="eyebrow" hidden></p>
-            <h1 id="title" tabindex="-1">Последний<br>свет</h1>
-            <p class="home-caption">Твой ритм. Твоя траектория.</p>
+            <h1 id="title" tabindex="-1">Последний свет</h1>
           </div>
           <p id="description" hidden></p>
           <dl class="result-stats" id="result-stats" hidden>
@@ -73,14 +71,15 @@
           <p id="result-mastery" class="result-mastery" hidden></p>
           <p id="result-progress" class="result-progress" hidden></p>
           <div class="overlay-actions">
-            <p class="home-mode">СВОБОДНЫЙ ЗАЕЗД <span>БЕЗ ТАЙМЕРА</span></p>
-            <button class="primary" id="play" type="button">В путь</button>
-            <button class="secondary" id="challenge" type="button" aria-haspopup="dialog"><span>Режимы</span><small>Другой маршрут</small></button>
-            <button class="secondary" id="garage" type="button" aria-haspopup="dialog"><span>Гараж</span><small>Твоя машина</small></button>
+            <button class="primary" id="play" type="button"><span id="play-label">В путь</span><small class="home-mode">Свободный заезд</small></button>
+            <div class="home-links">
+              <button class="secondary" id="challenge" type="button" aria-haspopup="dialog"><span>Режимы</span><small>Дрифт и грузовой рейс</small></button>
+              <button class="secondary" id="garage" type="button" aria-haspopup="dialog"><span>Гараж</span><small>Окраска и кузов</small></button>
+            </div>
             <button class="secondary" id="menu" type="button" hidden>В меню</button>
             <button class="secondary" id="resume" type="button" hidden></button>
-            <p class="home-controls"><span class="keyboard-guide">← → Руль · ↑ Газ</span><span class="touch-guide">Удерживай газ и кнопки руля</span><small>Отпусти газ, чтобы тормозить</small></p>
           </div>
+          <p class="home-controls"><span class="keyboard-guide"><kbd>←</kbd> <kbd>→</kbd> Руль <kbd>↑</kbd> Газ</span><span class="touch-guide">Удерживай газ и кнопки руля</span><small>Отпусти газ для торможения</small></p>
           <button class="secondary goal-save" id="goal-save" type="button" aria-pressed="false" hidden></button>
         </div>
       </div>
